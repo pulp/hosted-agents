@@ -1,0 +1,21 @@
+id: PULP-3162
+label: PyPI simple page cache retention
+status: active
+phase: 1-proposal
+phase_log:
+  1-proposal: 2026-12-18    # frozen plan posted as the PR description; awaiting a yes citing the plan SHA
+probability: {stage: 0.0, prod: 0.0}   # enable off, cap 0.0 until the plan is approved and the rollout starts
+probability_log: []
+revision: 351e1d2           # commit carrying the framework and patch 0091; deployment SHA recorded at rollout
+revisions_cleared: {carry: null, enable_prod: null}
+exit_criteria:
+  - {metric: stage soak, rule: "full exposure for 2 days, no new failure type in B, dispatch and outcome records present", status: not-yet-met}
+  - {metric: emit-site verification, rule: "posted in the experiment thread before the first dispatch", status: not-yet-met}
+  - {metric: p95 reduction, rule: "B p95 at least 10 percent below A at the 25 percent prod step with no new failure type", status: not-yet-met}
+verdict: null
+decision_log:
+  - {at: 2026-12-18, transition: proposed, link: https://github.com/pulp/pulp-service/pull/1931}
+evidence:
+  - https://redhat.atlassian.net/browse/PULP-3162
+  - https://github.com/pulp/pulp-service/pull/1931          # framework, patch 0091, plumbing and the frozen plan (description)
+provenance: created-by-experiments-rh 2026-12-18
