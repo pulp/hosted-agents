@@ -70,6 +70,13 @@ spec:
             secretKeyRef:
               name: maas
               key: token
+        # Phase 2 pair (leak-proofing): the nsec arrives by secretKeyRef, not a
+        # mounted Secret; every other credential lives in the broker sidecar.
+        - name: BUZZ_PRIVATE_KEY
+          valueFrom:
+            secretKeyRef:
+              name: agent-pulpbot
+              key: nsec
         - name: ANTHROPIC_MODEL
           value: rits/zai-org/glm-5-3
         - name: ANTHROPIC_DEFAULT_OPUS_MODEL
@@ -94,8 +101,6 @@ spec:
           value: localhost,127.0.0.1,.svc,.cluster.local,10.128.0.0/14,172.30.0.0/16
         - name: DISABLE_TELEMETRY
           value: '1'
-        - name: GITEA_TOKEN_FILE
-          value: /run/secrets/gitea/token
         - name: AGENT_PUBKEY
           value: 849e1ead3d5b32f9867673c57b4780cd4b5c9aa986496a712b5a79f3a1c3aa51
         - name: STAFF_CHANNEL
@@ -123,45 +128,6 @@ spec:
           mountPath: /home/agent
         - name: session
           mountPath: /run/agent-session
-        - name: agent-secret
-          mountPath: /run/secrets/agent
-          readOnly: true
-        - name: gitea-token
-          mountPath: /run/secrets/gitea
-          readOnly: true
-        # The shared Pulp agents CloudWatch credential (log-consumer-pulp-agents,
-        # app-interface !223382 / PULP-3049). Optional so the pod still starts if
-        # the Secret is absent; cloudwatch-logs reports it missing until it lands.
-        - name: cloudwatch-logs
-          mountPath: /run/secrets/cloudwatch-logs
-          readOnly: true
-        # Durable read only RDS Performance Insights for both accounts
-        # (app-interface !223699, approved 73df3437). Shared pulp-agents
-        # credentials, not agent-specific; mounted optional so a sync lag
-        # cannot FailedMount the pod (reads report absent until present).
-        - name: pi-prod
-          mountPath: /run/secrets/performance-insights-prod
-          readOnly: true
-        - name: pi-stage
-          mountPath: /run/secrets/performance-insights-stage
-          readOnly: true
-        # Read only OpenShift tokens for the four Pulp namespaces
-        # (app-interface !224109): get/list/watch only, no secrets read.
-        # Secret names follow the integration default
-        # <cluster>-<namespace>-<serviceAccount>; each holds one key, token.
-        # Optional for the same sync-lag reason.
-        - name: ro-pulp-prod
-          mountPath: /run/secrets/readonly/pulp-prod
-          readOnly: true
-        - name: ro-pulp-prod-workers
-          mountPath: /run/secrets/readonly/pulp-prod-workers
-          readOnly: true
-        - name: ro-pulp-stage
-          mountPath: /run/secrets/readonly/pulp-stage
-          readOnly: true
-        - name: ro-pulp-stage-workers
-          mountPath: /run/secrets/readonly/pulp-stage-workers
-          readOnly: true
       # The secret-broker sidecar (minimal step, 2026-12-17): the v0.1.20 image
       # turns every credential wrapper into a broker stub, and this container
       # is the half that holds the credentials and serves the allowlisted
