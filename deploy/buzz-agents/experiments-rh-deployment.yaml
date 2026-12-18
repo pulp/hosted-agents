@@ -64,7 +64,7 @@ spec:
         # buzz-agent-experiments-rh-v0.1.3 (built from 77e1b93, the PR 22
         # merge carrying the rds-pi and oc-ro wrappers), pinned by registry
         # digest like the other agents.
-        image: ghcr.io/pulp/buzz-agent-experiments-rh@sha256:2de2dc87433d41dde1ad1eaaf3e7fae9fbe6b741579c2d533edc0f485f4e4a8a
+        image: ghcr.io/pulp/buzz-agent-experiments-rh@sha256:45425bcb143f6054fd74a290804b7ee975716417d442d70fbce12be4648e425c  # v0.1.6, registry digest
         imagePullPolicy: IfNotPresent
         securityContext:
           allowPrivilegeEscalation: false
@@ -199,7 +199,7 @@ spec:
       # container keeps its mounts for now; moving them out entirely is the
       # leak-proofing promise line's step, not this one.
       - name: broker
-        image: ghcr.io/pulp/buzz-agent-experiments-rh@sha256:2de2dc87433d41dde1ad1eaaf3e7fae9fbe6b741579c2d533edc0f485f4e4a8a
+        image: ghcr.io/pulp/buzz-agent-experiments-rh@sha256:45425bcb143f6054fd74a290804b7ee975716417d442d70fbce12be4648e425c  # v0.1.6, registry digest
         imagePullPolicy: IfNotPresent
         command:
         - /usr/local/bin/broker-start
@@ -261,13 +261,13 @@ spec:
           readOnly: true
         # The alarm's state (seen offsets and reported value hashes) lives on
         # the state PVC, so a pod restart does not re-alarm on old
-        # transcripts. subPath rh is the PVC's existing top-level directory
-        # (the same tree mounted read only at /state/rh above), so the
-        # subPath exists before the pod starts; leak-alarm-state.json lands
-        # beside claude/, outside the projects glob the alarm scans.
+        # transcripts. subPath rh/leak-alarm is inside the PVC's existing
+        # top-level directory (the same tree mounted read only at /state/rh
+        # above) and kubelet creates the subPath directory before the pod
+        # starts; the state file lands outside the projects glob the alarm scans.
         - name: state
           mountPath: /var/lib/leak-alarm
-          subPath: rh
+          subPath: rh/leak-alarm
         - name: broker-home
           mountPath: /home/agent
         - name: agent-secret
