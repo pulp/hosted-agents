@@ -14,6 +14,14 @@ checker must stay ahead of the next edit that does.
 
 Red on a deployment whose session still mounts a Secret, green once the
 mounts move to the sidecar. Verified both ways when first authored.
+
+Also red on the fault behind the auditor's unread transcripts (staff
+f97708ec, Brian's Claude): a deployment whose image ships broker stubs
+(the bin wrappers that forward to broker-client behind a BROKER_MODE
+guard) but whose pod has no broker container to serve them. Every such
+stub then answers connection refused, so its checks silently read
+nothing. `--checks broker` runs only that rule, so CI can gate it before
+the session rule's remaining phase 2 pins roll.
 """
 import argparse
 import os
@@ -22,6 +30,7 @@ import sys
 import yaml
 
 DEPLOY_DIR = os.path.join(os.path.dirname(__file__), "..", "..", "deploy", "buzz-agents")
+IMAGE_DIR = os.path.join(os.path.dirname(__file__), "..", "..", ".buzz", "images")
 # The phase 2 pair: env var name -> (Secret name, key).
 def allowed_refs(slug):
     return {
@@ -77,25 +86,81 @@ def session_violations(path):
     return slug, out
 
 
+def image_stubs(slug):
+    """Wrapper names the agent image ships as broker stubs: its bin tools that
+    forward to broker-client behind a BROKER_MODE guard (the same pair the
+    build-time test_broker_stubs.py enforces). The base image's own
+    broker-client/broker-server/broker-start are the broker itself, not served
+    wrappers, and live in agent-base/, so they are not listed here."""
+    bindir = os.path.join(IMAGE_DIR, f"buzz-agent-{slug}", "bin")
+    stubs = []
+    if not os.path.isdir(bindir):
+        return stubs
+    for fn in sorted(os.listdir(bindir)):
+        path = os.path.join(bindir, fn)
+        if not os.path.isfile(path):
+            continue
+        try:
+            with open(path) as f:
+                src = f.read()
+        except OSError:
+            continue
+        if "BROKER_MODE" not in src:
+            continue
+        if ("exec broker-client" in src
+                or 'execvp("broker-client"' in src
+                or "execvp('broker-client'" in src):
+            stubs.append(fn)
+    return stubs
+
+
+def broker_violations(path):
+    """Fail when the image ships broker stubs but the pod has no broker container
+    to serve them (the 12-22/12-23 audits' fault: every stub call got connection
+    refused, so no transcripts were read)."""
+    with open(path) as f:
+        doc = yaml.safe_load(f)
+    name = doc["metadata"]["name"]
+    if not name.startswith("buzz-agent-"):
+        return None, []
+    slug = name.removeprefix("buzz-agent-")
+    stubs = image_stubs(slug)
+    if not stubs:
+        return slug, []
+    containers = [c.get("name") for c in doc["spec"]["template"]["spec"].get("containers", [])]
+    if "broker" not in containers:
+        return slug, [f"{name}: the image ships broker stubs ({', '.join(stubs)}) "
+                      f"but the pod has no broker container to serve them"]
+    return slug, []
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--agents", nargs="*",
                     help="agent slugs to check (default: every agent deployment)")
+    ap.add_argument("--checks", default="session,broker",
+                    help="comma separated checks to run (session, broker)")
     args = ap.parse_args()
+    checks = {c.strip() for c in args.checks.split(",") if c.strip()}
     failures = []
     for fn in sorted(os.listdir(DEPLOY_DIR)):
         if not fn.endswith("-deployment.yaml"):
             continue
-        slug, violations = session_violations(os.path.join(DEPLOY_DIR, fn))
+        path = os.path.join(DEPLOY_DIR, fn)
+        slug, violations = session_violations(path)
         if slug is None or (args.agents and slug not in args.agents):
             continue
-        failures += violations
+        if "session" in checks:
+            failures += violations
+        if "broker" in checks:
+            _, broker = broker_violations(path)
+            failures += broker
     for line in failures:
         print(f"FAIL {line}")
     if failures:
         print(f"check-session-secrets: {len(failures)} violation(s)")
         return 1
-    print("check-session-secrets: every checked session container is secret-free")
+    print("check-session-secrets: every checked deployment is clean")
     return 0
 
 

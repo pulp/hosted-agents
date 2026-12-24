@@ -198,15 +198,81 @@ class SessionSecretFree(unittest.TestCase):
         self.assertEqual(violations, [])
 
 
+class BrokerContainer(unittest.TestCase):
+    """The broker rule: an image that ships broker stubs needs a broker container."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        # image_stubs reads IMAGE_DIR, resolved at import time; repoint it so
+        # the fixture image is the only one seen. broker_violations does not
+        # read DEPLOY_DIR, so a bare fixture deployment path is enough.
+        self.orig_image_dir = check_session_secrets.IMAGE_DIR
+        check_session_secrets.IMAGE_DIR = os.path.join(self.tmp.name, "images")
+
+    def tearDown(self):
+        check_session_secrets.IMAGE_DIR = self.orig_image_dir
+
+    def write_stubs(self, slug, names):
+        bindir = os.path.join(self.tmp.name, "images", f"buzz-agent-{slug}", "bin")
+        os.makedirs(bindir, exist_ok=True)
+        for n in names:
+            with open(os.path.join(bindir, n), "w") as f:
+                if n == "plain":
+                    f.write("#!/bin/sh\nexit 0\n")
+                else:
+                    f.write('#!/bin/sh\n[ -z "${BROKER_MODE:-}" ] && exec broker-client %s "$@"\n' % n)
+
+    def check(self, slug, body):
+        path = os.path.join(self.tmp.name, f"{slug}-deployment.yaml")
+        with open(path, "w") as f:
+            f.write(f"apiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: buzz-agent-{slug}\n" + body)
+        return check_session_secrets.broker_violations(path)
+
+    def test_stub_image_without_broker_container_fails(self):
+        self.write_stubs("fixture", ["transcripts-get"])
+        slug, violations = self.check("fixture", """spec:
+  template:
+    spec:
+      containers:
+      - name: agent
+""")
+        self.assertEqual(violations, [
+            "buzz-agent-fixture: the image ships broker stubs (transcripts-get) "
+            "but the pod has no broker container to serve them"])
+
+    def test_stub_image_with_broker_container_is_clean(self):
+        self.write_stubs("fixture", ["transcripts-get"])
+        slug, violations = self.check("fixture", """spec:
+  template:
+    spec:
+      containers:
+      - name: agent
+      - name: broker
+""")
+        self.assertEqual(violations, [])
+
+    def test_image_without_stubs_is_clean(self):
+        self.write_stubs("fixture", ["plain"])
+        slug, violations = self.check("fixture", """spec:
+  template:
+    spec:
+      containers:
+      - name: agent
+""")
+        self.assertEqual(violations, [])
+
+
 class RealDeployments(unittest.TestCase):
     """The checker over the repo's own deployments, as CI will run it.
 
-    cos-rh, pulpbot and experiments-rh are green on their pending pins; on
-    main their sessions still carry mounts until those pins roll, and
-    auditor-rh stays red until its own rewiring. What must hold on main
-    today: the run completes and reports the auditor violation it always
-    reported, with no new envFrom/projected/init-container violation
-    anywhere (no deployment uses those today).
+    The session rule reports the open phase 2 pins: cos-rh, pulpbot and
+    experiments-rh on main until those pins roll. auditor-rh's rewiring is
+    PR 93, so both its session violation and its missing broker container
+    are legitimate on either side of that merge and are not asserted here;
+    what must hold everywhere: no envFrom/projected/init-container violation
+    anywhere (no deployment uses those today), and no broker violation for
+    any other agent.
     """
 
     def test_no_new_kinds_of_violation(self):
@@ -217,10 +283,15 @@ class RealDeployments(unittest.TestCase):
         new_kinds = [l for l in lines
                      if "envFrom" in l or "projected" in l or "init container" in l]
         self.assertEqual(new_kinds, [])
-        self.assertTrue(any("auditor-rh" in l and "mounts Secret volume" in l
-                            for l in lines),
-                        "the auditor-rh session violation disappeared; the "
-                        "checker's scope changed unexpectedly")
+
+    def test_broker_rule_clean_outside_auditor_rh(self):
+        proc = subprocess.run(
+            [sys.executable, os.path.join(HERE, "check-session-secrets.py"),
+             "--checks", "broker"], capture_output=True, text=True)
+        lines = [l for l in proc.stdout.splitlines() if l.startswith("FAIL")]
+        others = [l for l in lines if "auditor-rh" not in l]
+        self.assertEqual(others, [],
+                         "a deployment outside auditor-rh lost its broker container")
 
 
 if __name__ == "__main__":
