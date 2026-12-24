@@ -47,10 +47,12 @@ types:
 # author's role. alcove-dev writes it, and what it ships needs two review lines from two different roles on the
 # same head sha: one from cos-rh (the standing reviewer, Brian's yes, 2026-12-24, staff d95a62cc) and one from
 # the approvers; if cos-rh wrote or committed in the change its line does not count and two different approvers
-# are needed. Its deployment manifest and pod config are the deploy type below: people only. Until this type is
-# live the promoter's pull requests stay drafts.
+# are needed. Its deployment manifests are part of this type too (Brian's Claude, alcove-bench 616e3dc5,
+# 2026-12-24): the switch from rehearsal to real writes is a change to them, and it must never merge on one
+# line. Until this type is live the promoter's pull requests stay drafts.
 - name: promoter
-  paths: [.buzz/images/alcove-promoter/**, .github/workflows/build-alcove-promoter.yml]
+  paths: [.buzz/images/alcove-promoter/**, .github/workflows/build-alcove-promoter.yml,
+          deploy/buzz-agents/alcove-promoter-*, deploy/buzz-agents/alcove-promoter*]
   review: {roles: *definition_reviewers, count: 2, one_of: *approvers}
 # Image contents (their builds and deploys are enforcement and deploy, both above or below).
 - name: images
