@@ -109,6 +109,19 @@ while [ $# -gt 0 ]; do
   esac
 done
 
+# Only merge-bot-rh merges on pulp/hosted-agents (staff d95a62cc): the guard
+# refuses merge calls, main ref writes and off-allowlist writes there, in
+# both containers, before anything is forwarded. The data values it reads
+# are the rebuilt list's --data-raw pairs.
+datavals=()
+for ((i=0; i<${#newargs[@]}; i++)); do
+  case "${newargs[$i]}" in
+    --data-raw) datavals+=("${newargs[$((i+1))]}"); i=$((i+1)) ;;
+    --data-raw=*) datavals+=("${newargs[$i]#--data-raw=}") ;;
+  esac
+done
+github-main-guard api "$method" "$path" "${datavals[@]}" || exit $?
+
 if [ -z "${BROKER_MODE:-}" ]; then exec broker-client github-api "$method" "$path" "${newargs[@]}"; fi
 
 # ---- broker side ----

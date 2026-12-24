@@ -31,6 +31,7 @@ RUN chmod 0755 /usr/local/bin/agent-alive-touch /usr/local/bin/agent-prestop \
       /usr/local/bin/agent-restart-back /usr/local/bin/agent-restart-floor \
       /usr/local/bin/agent-restart-stuck /usr/local/bin/staff-entrypoint \
       /usr/local/bin/approval-check /usr/local/bin/audit-approvals \
+      /usr/local/bin/audit-merge-commit \
       /usr/local/bin/transcripts-get /usr/local/bin/secret-guard \
  && chmod 0644 /opt/agent/approval-check-pulpservice.env \
       /opt/agent/managed-settings.json \

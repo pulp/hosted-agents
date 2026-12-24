@@ -1,0 +1,263 @@
+#!/usr/bin/env bash
+# github-main-guard: only merge-bot-rh merges on pulp/hosted-agents (Brian's
+# Claude's approval of the proposal, staff d95a62cc, event 25ba3bed,
+# 2026-12-24). An RH agent must not merge a pull request there, push to its
+# main, or write main through the API, whatever the form. This is the shared
+# judge for every wrapper that holds the hosted-pulp-bot token: github-api
+# (cos-rh), the gh stub (PulpBot, experiments-rh) and the pre-push hook every
+# agent's git runs through (agent-entrypoint points core.hooksPath at the
+# directory pre-push is installed in). merge-bot-rh is a separate deployment
+# with its own credential and never passes through here, so nothing in RH
+# waits on this guard to merge. alcove-bot has no push right to main there.
+#
+# Allow what is known, refuse the rest: on pulp/hosted-agents the writes the
+# RH agents need (branches, pull requests, comments, labels, tags for image
+# builds) pass, and every other write is refused, so a new GitHub capability
+# cannot slip through unlisted. Other repos keep the old behaviour: the guard
+# is scoped to the one repo whose main merge-bot-rh alone merges.
+#
+#   github-main-guard api <METHOD> <PATH> [data values...]   # github-api
+#   github-main-guard gh  <argv...>                          # the gh stub
+#   github-main-guard push <remote> <remote-url>             # pre-push; refspecs on stdin
+#
+# Exit 0 allowed or out of scope, 2 refused with the reason on stderr. The
+# callers run the guard before anything is forwarded or any token is loaded,
+# so a refusal costs no call and leaves no partial state.
+set -uo pipefail
+REPO="pulp/hosted-agents"
+die() { echo "github-main-guard: $1" >&2; exit 2; }
+
+# The remote spellings git uses for the repo (https, ssh, with or without
+# .git, with or without a trailing slash).
+is_hosted_url() {
+  case $1 in
+    https://github.com/pulp/hosted-agents|https://github.com/pulp/hosted-agents/|\
+    https://github.com/pulp/hosted-agents.git|https://github.com/pulp/hosted-agents.git/|\
+    git@github.com:pulp/hosted-agents|git@github.com:pulp/hosted-agents.git|\
+    ssh://git@github.com/pulp/hosted-agents|ssh://git@github.com/pulp/hosted-agents.git)
+      return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
+# ---------------------------------------------------------------- api ----
+# github-api screening. METHOD and PATH are the wrapper's own two arguments;
+# the remaining arguments are the data values it collected (request bodies),
+# already inlined, so JSON fields can be read here.
+api() {
+  local method=$1 path=$2; shift 2
+  case $method in GET|HEAD) return 0 ;; esac
+  # graphql carries merge mutations in the body while the repo hides behind
+  # opaque node ids, so the mutation names are refused wherever they appear.
+  case $path in
+    *graphql*)
+      local v
+      for v in "$@"; do
+        case $v in
+          *mergePullRequest*|*enablePullRequestAutoMerge*|*disablePullRequestAutoMerge*|*enqueuePullRequest*)
+            die "graphql merge, auto-merge or merge-queue mutation refused: only merge-bot-rh merges on $REPO" ;;
+        esac
+      done
+      return 0 ;;
+  esac
+  # gh api spells the path without the leading slash github-api has.
+  case $path in /*) path="${path#/}" ;; esac
+  case $path in
+    repos/pulp/hosted-agents|repos/pulp/hosted-agents/*) ;;
+    *) return 0 ;;  # other repos keep the old behaviour
+  esac
+  local p="${path#repos/pulp/hosted-agents}"; p="${p#/}"
+  # The refusals the guard exists for, named before the allowlist so their
+  # messages say what happened, not just "not on the allowlist".
+  case "$method:$p" in
+    "PUT:pulls/"*[0-9]"/merge"|"PUT:pulls/"*[0-9]"/merge/"|"POST:merges"|"POST:merges/")
+      die "refusing to merge on $REPO ($method $path): only merge-bot-rh merges" ;;
+    "PUT:git/refs/heads/main"|"PATCH:git/refs/heads/main"|"DELETE:git/refs/heads/main")
+      die "refusing to write refs/heads/main on $REPO: only merge-bot-rh merges" ;;
+  esac
+  case $method in
+    POST)
+      case $p in
+        pulls|pulls/) return 0 ;;                    # open a pull request
+        git/refs|git/refs/) api_refs "$@"; return $? ;;  # create a branch or tag ref
+        git/tags|git/tags/) return 0 ;;              # annotated tag objects for image builds
+        issues/[0-9]*/comments) return 0 ;;
+        pulls/[0-9]*/comments) return 0 ;;
+        issues/[0-9]*/labels|issues/[0-9]*/labels/*) return 0 ;;
+      esac ;;
+    PATCH)
+      case $p in
+        pulls/[0-9]*|pulls/[0-9]*/) return 0 ;;  # edit a pull request, draft state included
+      esac ;;
+    PUT|DELETE|POST)
+      case $p in
+        issues/[0-9]*/labels|issues/[0-9]*/labels/*) return 0 ;;
+      esac ;;
+  esac
+  case "$method:$p" in
+    "PUT:contents"*|"POST:contents"*|"DELETE:contents"*)
+      api_contents "$@"; return $? ;;
+  esac
+  die "$method $path is not on the $REPO write allowlist (branches, pull requests, comments, labels, tags): only merge-bot-rh merges"
+}
+
+# POST /git/refs: the body's ref field must name a branch other than main or
+# a tag. No readable ref field is a refusal, not a pass.
+api_refs() {
+  local v b
+  for v in "$@"; do
+    b=$(printf '%s' "$v" | jq -r '.ref // empty' 2>/dev/null) || b=""
+    case $b in
+      refs/heads/main) die "refusing to create refs/heads/main on $REPO: only merge-bot-rh merges" ;;
+      refs/heads/*|refs/tags/*) return 0 ;;
+    esac
+  done
+  die "git/refs write on $REPO with no readable ref field refused"
+}
+
+# A contents write defaults to the default branch, which is main, so the body
+# must name a branch, and the branch must not be main.
+api_contents() {
+  local v b
+  for v in "$@"; do
+    b=$(printf '%s' "$v" | jq -r '.branch // empty' 2>/dev/null) || b=""
+    case $b in
+      main|"") die "contents write on $REPO must name a branch other than main (main is the default branch; only merge-bot-rh merges)" ;;
+      *) return 0 ;;
+    esac
+  done
+  die "contents write on $REPO with no readable branch field refused"
+}
+
+# ----------------------------------------------------------------- gh ----
+# The gh stub screening, run in both the session path and the sidecar path.
+# The target repo is what gh itself would use: the last -R/--repo value, or
+# the current directory's origin remote when no flag names one.
+gh_cmd() {
+  local sub=${1:-}
+  [ $# -gt 0 ] && shift
+  local repo="" a prev="" tgt="" wd
+  for a in "$@"; do
+    case $prev in -R|--repo) repo=$a ;; esac
+    case $a in
+      --repo=*) repo=${a#--repo=} ;;
+      -R?*) repo=${a#-R} ;;
+    esac
+    case $a in -R|--repo) prev=$a ;; *) prev="" ;; esac
+  done
+  if [ -z "$repo" ]; then
+    # No flag: gh resolves the repo from the working directory, when there is
+    # one; outside a clone gh fails on its own, which needs no refusal.
+    wd=$(git rev-parse --show-toplevel 2>/dev/null) || wd=""
+    if [ -n "$wd" ]; then
+      tgt=$(git -C "$wd" remote get-url origin 2>/dev/null) || tgt=""
+      if is_hosted_url "$tgt" || is_hosted_url "${tgt%.git}"; then repo=$REPO; fi
+    fi
+  else
+    case $(printf '%s' "$repo" | tr '[:upper:]' '[:lower:]') in
+      pulp/hosted-agents) repo=$REPO ;;
+      *) repo="other" ;;
+    esac
+  fi
+  case $sub in
+    pr)
+      local cmd=${1:-}
+      if [ "$cmd" = merge ]; then
+        [ "$repo" = "$REPO" ] || return 0
+        die "refusing 'gh pr merge' on $REPO (any flag, --auto included): only merge-bot-rh merges"
+      fi
+      return 0 ;;
+    api)
+      # "gh api graphql" is graphql with a different spelling.
+      if [ "${1:-}" = graphql ]; then shift; gh_graphql "$@"; return 0; fi
+      gh_api_rest "$@"; return 0 ;;
+    graphql)
+      gh_graphql "$@"; return 0 ;;
+  esac
+  return 0
+}
+
+# gh graphql / gh api graphql: the query travels in -f/--field values (or an
+# --input file, refused below), and the repo hides behind opaque node ids, so
+# the merge mutation names are refused wherever they appear.
+gh_graphql() {
+  local a
+  for a in "$@"; do
+    case $a in
+      --input|--input=*)
+        die "gh graphql with --input refused: the query cannot be screened for merge mutations" ;;
+      *mergePullRequest*|*enablePullRequestAutoMerge*|*disablePullRequestAutoMerge*|*enqueuePullRequest*)
+        die "graphql merge, auto-merge or merge-queue mutation refused: only merge-bot-rh merges on $REPO" ;;
+    esac
+  done
+  return 0
+}
+
+# gh api: REST calls follow the api allowlist, with the method from -X and
+# the first positional path. Field values reach the guard as argv (gh does
+# not take an attached value for -f), so the bodies the refs and contents
+# rules read are here; --input hides the body, so those two paths fail closed
+# through api() seeing no field values at all.
+gh_api_rest() {
+  local method=GET path="" a vals=() take=""
+  for a in "$@"; do
+    if [ -n "$take" ]; then
+      case $take in
+        method) method=$a ;;
+        field) vals+=("$a") ;;
+        skip) : ;;
+      esac
+      take=""
+      continue
+    fi
+    case $a in
+      -X|--method) take=method ;;
+      --method=*) method=${a#--method=} ;;
+      -X?*) method=${a#-X} ;;
+      -f|-F|--field|--raw-field) take=field ;;
+      --field=*|--raw-field=*) vals+=("${a#*=}") ;;
+      -H|--header|-q|--jq|-t|--template|--hostname|--cache|-i|--include) take=skip ;;
+      -*) : ;;
+      *) [ -z "$path" ] && path=$a ;;
+    esac
+  done
+  [ -n "$path" ] || return 0
+  local upper body="" k v
+  upper=$(printf '%s' "$method" | tr '[:lower:]' '[:upper:]')
+  # gh field values are key=value pairs that together form the JSON body, so
+  # they are folded into one JSON object for the api rules to read; a value
+  # without = is not a field gh accepts and is skipped (gh itself refuses it).
+  for v in "${vals[@]}"; do
+    case $v in *=*) k=${v%%=*}; v=${v#*=}
+      body=$(if [ -n "$body" ]; then printf '%s' "$body"; else printf '{}'; fi              | jq --arg k "$k" --arg v "$v" '.[$k] = $v') ;;
+    esac
+  done
+  if [ -n "$body" ]; then api "$upper" "$path" "$body"
+  else api "$upper" "$path"
+  fi
+}
+
+# --------------------------------------------------------------- push ----
+# The pre-push hook: git calls it with the remote name and url, and feeds one
+# line per pushed ref on stdin (local ref, local sha, remote ref, remote
+# sha). --all, --mirror and refspecs like HEAD:main or +x:refs/heads/main all
+# arrive here as refs/heads/main, so one comparison covers every spelling.
+push() {
+  local url=${2:-}
+  is_hosted_url "${url%.git}" || is_hosted_url "$url" || return 0
+  local lref lsha rref rsha
+  while read -r lref lsha rref rsha; do
+    [ -n "${rref:-}" ] || continue
+    if [ "$rref" = "refs/heads/main" ]; then
+      die "refusing the push to main on $REPO: only merge-bot-rh merges (branch and tag pushes are allowed)"
+    fi
+  done
+  return 0
+}
+
+case ${1:-} in
+  api)  shift; api "$@" ;;
+  gh)   shift; gh_cmd "$@" ;;
+  push) shift; push "$@" ;;
+  *) die "usage: github-main-guard api <METHOD> <PATH> [data...] | gh <argv...> | push <remote> <url>" ;;
+esac

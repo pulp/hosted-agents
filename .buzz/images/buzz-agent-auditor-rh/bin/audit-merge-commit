@@ -1,0 +1,44 @@
+#!/bin/bash
+# audit-merge-commit: the auditor's code check that only merge-bot-rh merges
+# to main on pulp/hosted-agents (staff d95a62cc, 2026-12-24). Every
+# first-parent commit on main since yesterday whose subject is not a
+# merge-bot-rh merge is printed as a HAND MERGE line with its author and
+# subject: a person's merge is expected only while the bot itself is down,
+# and anything else is a finding to report. Warn mode: this lists, it never
+# blocks, and it exits 0 unless the clone itself fails, the same shape as
+# audit-approvals.
+#
+# One read only identity (auditor-rh): the repo is public, so the clone needs
+# no credential. It only reads.
+set -uo pipefail
+
+repo=""
+tmp=""
+if [ "${1:-}" = SKIPCLONE ]; then
+  # Test hook: use the repo directory named by $2 (run from its parent) instead
+  # of cloning, so the test suite can exercise the log reading offline.
+  repo=${2:?SKIPCLONE needs a repo dir}
+else
+  tmp=$(mktemp -d) || { echo "hosted-agents: no tmp dir"; exit 1; }
+  # A timeout so a hung clone fails the check (reported as CHECK FAILED)
+  # instead of blocking the daily audit forever.
+  if ! timeout 120 git clone --quiet https://github.com/pulp/hosted-agents.git "$tmp/hosted-agents" 2>/dev/null; then
+    rm -rf "$tmp"; echo "CHECK FAILED (hosted-agents): clone failed or timed out"; exit 1
+  fi
+  repo="$tmp/hosted-agents"
+fi
+rev=origin/main
+[ "${1:-}" = SKIPCLONE ] && rev=HEAD  # a test repo has no origin/main
+out=$(cd "$repo" && git log --first-parent --since=yesterday \
+        --format='%H%x09%an%x09%s' "$rev" 2>/dev/null)
+[ -n "$tmp" ] && rm -rf "$tmp"
+status=0
+while IFS=$'\t' read -r sha author subject; do
+  [ -n "${sha:-}" ] || continue
+  case $subject in
+    "merge-bot-rh merged #"*) : ;;
+    *) echo "HAND MERGE: $sha $author $subject"; status=1 ;;
+  esac
+done <<< "$out"
+[ $status -eq 0 ] && echo "main merges: every first-parent commit since yesterday is a merge-bot-rh merge"
+exit 0

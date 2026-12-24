@@ -24,6 +24,10 @@ import unittest
 import unittest.mock
 
 IMAGES = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+# github-main-guard ships in the agent-base image (/usr/local/bin), and the
+# wrappers under test call it from PATH; put the source dir there for the tests.
+os.environ["PATH"] = (os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+                      + ":" + os.environ["PATH"])
 ALCOVE_BIN = os.path.join(IMAGES, "buzz-agent-alcove-dev", "bin")
 
 # The bin/ scripts run by these tests are 100644 in git; the Containerfiles
