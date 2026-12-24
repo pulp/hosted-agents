@@ -187,6 +187,10 @@ def load_types(text):
         review = t.get("review")
         out.append({"name": str(t["name"]), "paths": [str(p) for p in t.get("paths") or []],
                     "roles": [str(r) for r in (review or {}).get("roles") or []],
+                    # A type may ask for two lines instead of one (Brian's decision, 2026-12-24, staff d95a62cc):
+                    # count lines from count different roles, at least one of them from one_of.
+                    "count": int((review or {}).get("count") or 1),
+                    "one_of": [str(r) for r in (review or {}).get("one_of") or []],
                     "authors": [str(r) for r in t.get("authors") or []],
                     "author_alone": [str(r) for r in t.get("author_alone") or []],
                     "auto": [str(r) for r in t.get("auto") or []]})
@@ -379,6 +383,21 @@ def decide(pr, files, types, org, reviews):
         ok = [r for r in reviews if r["role"] in t["roles"] and r["role"] != author_role and r["role"] not in below_author]
         if not t["roles"]:
             why.append(f"{name}: no review can approve this type")
+        elif t["count"] > 1:
+            # Two lines from two different roles, at least one from one_of (Brian's decision, 2026-12-24, staff
+            # d95a62cc): one from cos-rh and one from the approvers, or two different approvers when cos-rh's line
+            # does not count. One role's line never counts twice.
+            distinct = []
+            for r in ok:
+                if r["role"] not in [d["role"] for d in distinct]:
+                    distinct.append(r)
+            who = author_role or f"login {pr.get('author')} (not on the org chart)"
+            if len(distinct) < t["count"] or (t["one_of"] and not any(r["role"] in t["one_of"] for r in distinct)):
+                why.append(f"{name}: needs {t['count']} review lines from {t['count']} different roles"
+                           + (f", one from {' or '.join(t['one_of'])}" if t["one_of"] else "")
+                           + f" (author: {who})")
+            else:
+                counted.extend(distinct[:t["count"]])
         elif not ok:
             who = author_role or f"login {pr.get('author')} (not on the org chart)"
             why.append(f"{name}: needs a review line from {' or '.join(t['roles'])} (author: {who})")

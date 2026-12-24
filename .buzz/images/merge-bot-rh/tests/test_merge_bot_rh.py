@@ -374,14 +374,19 @@ class CommitConflict(unittest.TestCase):
         self.assertIn("cos-rh", text)
         self.assertIn("authored or committed in this pull request", text)
 
-    def test_the_same_pull_request_still_merges_on_an_approver_line(self):
-        self.run_with_commits([self.commit(author_email="cos-rh@agents.pulpproject.org")],
-                              [review("cos-rh"), review("brians-claude")])
+    def test_a_dropped_line_needs_two_different_approvers_to_merge(self):
+        # cos-rh committed inside, so its line does not count: one approver line is not enough, two different
+        # approvers are (Brian's decision, 2026-12-24, staff d95a62cc).
+        commits = [self.commit(author_email="cos-rh@agents.pulpproject.org")]
+        self.run_with_commits(commits, [review("cos-rh"), review("brians-claude")])
+        self.assertEqual(len(self.comments), 1)
+        self.assertIn("not counted", self.comments[0][2])
+        self.run_with_commits(commits, [review("cos-rh"), review("brians-claude"), review("dkliban")])
         self.assertEqual(self.comments[-1][0], "merge")
-        self.assertNotIn("not counted", "".join(t for _, _, t in self.comments[:-1]))
 
     def test_a_clean_history_keeps_cos_rhs_line(self):
-        self.run_with_commits([self.commit(login="alcove-bot", author_email="dev@alcove.ai")], [review("cos-rh")])
+        self.run_with_commits([self.commit(login="alcove-bot", author_email="dev@alcove.ai")],
+                              [review("cos-rh"), review("brians-claude")])
         self.assertEqual(self.comments[-1][0], "merge")
 
     def test_a_pushed_login_conflicts_even_when_the_emails_are_clean(self):
@@ -404,6 +409,54 @@ class CommitConflict(unittest.TestCase):
         with mock.patch.object(m, "github_pages", side_effect=lambda p: calls.append(p) or []):
             m.decide_one(pr(), ORG, [CH], TYPES, [], True, None)
         self.assertEqual(calls, [])
+
+
+class TwoApprovals(unittest.TestCase):
+    """The promoter type asks for two review lines from two different roles on the same head sha, one from cos-rh
+    and one from the approvers; when cos-rh's line does not count, two different approvers are needed (Brian's
+    decision, 2026-12-24, staff d95a62cc)."""
+
+    def d(self, events, author="alcove-bot", **kw):
+        p = pr(author=author, **kw)
+        return decide(p, files(".buzz/images/alcove-promoter/promote.go"), events)
+
+    def test_only_cos_rhs_line_does_not_merge(self):
+        d = self.d([review("cos-rh")])
+        self.assertFalse(d["merge"])
+        self.assertTrue(any("2 review lines" in w or "two" in w for w in d["why"]), d["why"])
+
+    def test_only_an_approvers_line_does_not_merge(self):
+        self.assertFalse(self.d([review("brians-claude")])["merge"])
+        self.assertFalse(self.d([review("dkliban")])["merge"])
+
+    def test_cos_rh_plus_an_approver_merges(self):
+        for approver in ("brian", "dkliban", "ddebrito", "brians-claude"):
+            d = self.d([review("cos-rh"), review(approver)])
+            self.assertTrue(d["merge"], approver)
+            self.assertEqual([r["role"] for r in d["reviews"]], ["cos-rh", approver])
+
+    def test_two_different_approvers_merge_without_cos_rh(self):
+        d = self.d([review("dkliban"), review("brians-claude")])
+        self.assertTrue(d["merge"])
+        self.assertEqual([r["role"] for r in d["reviews"]], ["dkliban", "brians-claude"])
+
+    def test_both_lines_but_on_different_heads(self):
+        # counted_reviews only keeps lines naming this head sha, so a line for an older head does not help.
+        d = self.d([review("cos-rh"), review("dkliban", sha="b" * 40)])
+        self.assertFalse(d["merge"])
+        self.assertEqual([r["role"] for r in d["reviews"]], [])
+
+    def test_one_persons_line_never_counts_twice(self):
+        d = self.d([review("dkliban"), review("dkliban", at=1_700_000_001)])
+        self.assertFalse(d["merge"])  # one key, one line, one role
+        d = self.d([review("cos-rh"), review("brians-claude"), review("brians-claude", at=1_700_000_001)])
+        self.assertTrue(d["merge"])
+        self.assertEqual(len(d["reviews"]), 2)
+
+    def test_the_why_names_the_requirement_and_the_author(self):
+        d = self.d([review("cos-rh")])
+        self.assertIn("one from brian or dkliban or ddebrito or brians-claude", " ".join(d["why"]))
+        self.assertIn("alcove-dev", " ".join(d["why"]))
 
 
 class Deployment(unittest.TestCase):
