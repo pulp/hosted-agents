@@ -9,7 +9,10 @@ gets a comment saying so, because a silent skip reads as the bot being broken (s
 
 A type may also name `auto` roles (Brian's decision, 2026-12-17, staff a9878ceb): a pull request whose author's role
 is in it needs no review line for that type and merges as soon as the head sha's check runs pass. Trust and
-enforcement types keep their review line; the config decides which is which.
+enforcement types keep their review line; the config decides which is which. A pull request from a fork never uses
+auto, whatever its type or author (Brian's Claude, alcove-bench 7997d8ee, 2026-12-24): the roster's fork_logins
+names the logins whose forks the bot reads at all, and those pull requests always need their review lines. Their
+files and commits are read from the pull request's head at its exact sha, and the merge names that sha.
 
 It is automation plus an audit trail, not a hard fence: it merges with the hosted-pulp-bot token that cos-rh and
 PulpBot also hold (Brian's choice of one shared GitHub identity), so anything holding that token could merge without
@@ -245,6 +248,13 @@ def foreign(pr, paths, act):
         comment_once(pr["number"], pr["head"],
                      "not merged: this pull request mixes Buzz and non-Buzz paths (" + ", ".join(off)
                      + "); the bot only merges pull requests entirely on Buzz paths")
+    elif act and pr.get("listed_fork"):
+        # A listed fork's pull request skipped for its paths says so too (alcove-bench 7997d8ee): silence there
+        # cost us time, same as the mixed case.
+        count("waiting")
+        comment_once(pr["number"], pr["head"],
+                     "not merged: this pull request is from a listed fork and touches no Buzz paths ("
+                     + ", ".join(off) + "); the bot only merges pull requests entirely on Buzz paths")
     return True
 
 
@@ -392,11 +402,13 @@ def decide(pr, files, types, org, reviews):
         if t["authors"] and author_role not in t["authors"]:
             why.append(f"{name}: only {' or '.join(t['authors'])} may author this type (author: {author_role or pr.get('author')})")
             continue
-        if author_role and author_role in t["auto"]:
-            # Routine change (staff a9878ceb): no review line, merged once the head sha's check runs pass.
+        if author_role and author_role in t["auto"] and not pr.get("from_fork"):
+            # Routine change (staff a9878ceb): no review line, merged once the head sha's check runs pass. Never
+            # from a fork (alcove-bench 7997d8ee): whatever the type or the author, a fork's pull request always
+            # needs its review lines, so the requirement below applies instead.
             auto_used.add(name)
             continue
-        if author_role and author_role in t["author_alone"]:
+        if author_role and author_role in t["author_alone"] and not pr.get("from_fork"):
             continue
         ok = [r for r in reviews if r["role"] in t["roles"] and r["role"] != author_role and r["role"] not in below_author]
         if not t["roles"]:
@@ -623,6 +635,8 @@ def _read_files(pr):
         os.makedirs(WORK, exist_ok=True)
         run_git("init", "--bare", "-q", WORK, cwd=False)
     n = pr["number"]
+    # refs/pull/N/head is the pull request's own head ref, which GitHub mirrors for fork pull requests too, so
+    # files and commits are read from the head at its exact sha wherever the branch lives (alcove-bench 7997d8ee).
     run_git("fetch", "-q", "--filter=blob:none", GIT_URL,
             f"+refs/heads/{BASE}:refs/remotes/main", f"+refs/pull/{n}/head:refs/pr/{n}")
     if git("rev-parse", f"refs/pr/{n}").strip() != pr["head"]:
@@ -682,13 +696,33 @@ def pass_summary(n_open, seconds, now=None):
         log(f"pass: {summary} ({seconds:.0f} s)")
         _last.update(summary=summary, at=now)
 
+def bot_prs(prs, only, forks):
+    """The pull requests the bot considers: drafts wait silently, a branch in the repository itself is always the
+    bot's business, and a fork's branch only when its author's login is listed in the roster's fork_logins
+    (Brian's Claude, alcove-bench 7997d8ee, 2026-12-24). An unlisted fork is not the bot's business, as before.
+    A considered fork pull request is marked from_fork: auto never applies to it, whatever its type or author."""
+    out = []
+    for p in prs:
+        if only is not None and p["number"] != only:
+            continue
+        if p["draft"]:
+            continue
+        p = {**p, "from_fork": p["head_repo"] != REPO}
+        if p["from_fork"]:
+            if str(p["author"]).lower() not in forks:
+                continue
+            p["listed_fork"] = True
+        out.append(p)
+    return out
+
+
 def one_pass(only=None, act=True):
     roster = yaml.safe_load(raw_file(ROSTER_PATH)) or {}
     org = with_login_roles(load_org(raw_file(roster.get("org_chart", ".buzz/config/org-chart.yaml"))), roster.get("login_roles"))
     channels = [str(c) for c in roster.get("review_channels") or []]
     types = load_types(raw_file(TYPES_PATH))
-    # Only branches in the repository itself (a fork's branch is not the bot's business), and drafts wait silently.
-    prs = [p for p in open_prs() if (only is None or p["number"] == only) and p["head_repo"] == REPO and not p["draft"]]
+    forks = {str(l).lower() for l in roster.get("fork_logins") or []}
+    prs = bot_prs(open_prs(), only, forks)
     events = None
     _tally.clear()
     started = time.time()

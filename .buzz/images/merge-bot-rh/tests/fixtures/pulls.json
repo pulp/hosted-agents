@@ -4,5 +4,11 @@
   "base": {"ref": "main"}},
  {"number": 1750, "draft": true, "user": {"login": "dkliban"},
   "head": {"sha": "dddddddddddddddddddddddddddddddddddddddd", "ref": "example2", "repo": {"full_name": "dkliban/hosted-agents"}},
+  "base": {"ref": "main"}},
+ {"number": 1751, "draft": false, "user": {"login": "alcove-bot"},
+  "head": {"sha": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee", "ref": "promoter", "repo": {"full_name": "alcove-bot/hosted-agents"}},
+  "base": {"ref": "main"}},
+ {"number": 1752, "draft": false, "user": {"login": "dkliban"},
+  "head": {"sha": "ffffffffffffffffffffffffffffffffffffffff", "ref": "example3", "repo": {"full_name": "dkliban/hosted-agents"}},
   "base": {"ref": "main"}}
 ]

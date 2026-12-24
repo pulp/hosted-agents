@@ -473,6 +473,69 @@ class TwoApprovals(unittest.TestCase):
         self.assertIn("alcove-dev", " ".join(d["why"]))
 
 
+def fork_pr(n=7, author="alcove-bot", repo="alcove-bot/hosted-agents", **kw):
+    return {"number": n, "author": author, "head": SHA, "draft": False, "base": "main", "head_repo": repo, **kw}
+
+
+class ForkPullRequests(unittest.TestCase):
+    """A listed login's fork is the bot's business (Brian's Claude, alcove-bench 7997d8ee, 2026-12-24): its pull
+    requests always need their review lines — auto never applies, whatever the type or author — and a skip for
+    its paths is said in a comment, not silent. Files, commits and the merge all pin the head sha (StateClone and
+    GitHubLayer hold that). Unlisted forks and drafts stay ignored."""
+
+    def test_the_listed_fork_with_both_lines_merges(self):
+        d = decide(fork_pr(), files(".buzz/images/alcove-promoter/promote.go"),
+                   [review("cos-rh"), review("brians-claude")])
+        self.assertTrue(d["merge"], d["why"])
+        self.assertEqual([r["role"] for r in d["reviews"]], ["cos-rh", "brians-claude"])
+
+    def test_one_line_is_refused(self):
+        for only in ("cos-rh", "brians-claude", "brian"):
+            d = decide(fork_pr(), files(".buzz/images/alcove-promoter/promote.go"), [review(only)])
+            self.assertFalse(d["merge"], only)
+            self.assertTrue(any("2 review lines" in w for w in d["why"]), d["why"])
+
+    def test_auto_never_applies_from_a_fork(self):
+        types = m.load_types("types:\n- name: t\n  paths: ['.buzz/x.md']\n  auto: [cos-rh]\n"
+                             "  review: {roles: [brian]}\n")
+        # The same author and type: from the repository it merges on auto, from a fork it needs a line.
+        self.assertTrue(m.decide({"number": 7, "author": "hosted-pulp-bot", "head": SHA, "draft": False,
+                                  "base": "main"}, files(".buzz/x.md"), types, ORG, [])["merge"])
+        d = m.decide(fork_pr(author="hosted-pulp-bot", repo="hosted-pulp-bot/hosted-agents", from_fork=True),
+                     files(".buzz/x.md"), types, ORG, [])
+        self.assertFalse(d["merge"])
+        self.assertTrue(any("needs a review line" in w for w in d["why"]), d["why"])
+
+    def test_a_new_push_after_a_review_line_drops_that_line(self):
+        d = decide(fork_pr(), files(".buzz/images/alcove-promoter/promote.go"),
+                   [review("cos-rh"), review("brians-claude", sha="b" * 40)])
+        self.assertFalse(d["merge"])
+        self.assertEqual(d["reviews"], [])
+
+    def test_an_off_path_fork_pull_request_says_so_instead_of_staying_silent(self):
+        comments = []
+        with mock.patch.object(m, "comment_once", side_effect=lambda n, h, t: comments.append((n, h, t))):
+            self.assertTrue(m.foreign({**fork_pr(), "listed_fork": True}, ["docs/x.md", ".gitignore"], True))
+        self.assertEqual(len(comments), 1)
+        self.assertIn("listed fork", comments[0][2])
+        self.assertIn("no Buzz paths", comments[0][2])
+
+    def test_a_repo_branch_off_path_pull_request_stays_silent(self):
+        comments = []
+        with mock.patch.object(m, "comment_once", side_effect=lambda n, h, t: comments.append((n, h, t))):
+            self.assertTrue(m.foreign(pr(), ["docs/x.md", ".gitignore"], True))
+        self.assertEqual(comments, [])
+
+    def test_bot_prs_takes_a_repo_branch_and_a_listed_fork_only(self):
+        got = m.bot_prs([fork_pr(1, author="hosted-pulp-bot", repo="pulp/hosted-agents"),
+                         fork_pr(2, author="alcove-bot"),
+                         fork_pr(3, author="dkliban", repo="dkliban/hosted-agents"),
+                         fork_pr(4, author="alcove-bot", draft=True),
+                         fork_pr(5, author="alcove-bot")], None, {"alcove-bot"})
+        self.assertEqual([(p["number"], p["from_fork"], p.get("listed_fork")) for p in got],
+                         [(1, False, None), (2, True, True), (5, True, True)])
+
+
 class Deployment(unittest.TestCase):
     def test_a_running_deployment_pins_the_image_by_digest(self):
         doc = m.yaml.safe_load(repo_file("deploy/buzz-agents/merge-bot-rh-deployment.yaml"))
@@ -722,7 +785,10 @@ class GitHubLayer(unittest.TestCase):
         with mock.patch("urllib.request.urlopen", self.fake):
             got = m.open_prs()
         self.assertEqual([(p["number"], p["author"], p["head_repo"], p["draft"]) for p in got],
-                         [(1749, "hosted-pulp-bot", "pulp/hosted-agents", False), (1750, "dkliban", "dkliban/hosted-agents", True)])
+                         [(1749, "hosted-pulp-bot", "pulp/hosted-agents", False),
+                          (1750, "dkliban", "dkliban/hosted-agents", True),
+                          (1751, "alcove-bot", "alcove-bot/hosted-agents", False),
+                          (1752, "dkliban", "dkliban/hosted-agents", False)])
         self.assertIn("state=open&base=main", self.calls[0][1])
 
     def test_merge_pins_the_head_and_squashes(self):
@@ -765,13 +831,16 @@ class GitHubLayer(unittest.TestCase):
             with self.assertRaises(urllib.error.HTTPError):
                 m.github("GET", "/x")
 
-    def test_forks_and_drafts_are_not_considered(self):
+    def test_unlisted_forks_and_drafts_are_not_considered(self):
         seen = []
         with mock.patch("urllib.request.urlopen", self.fake), \
              mock.patch.object(m, "raw_file", side_effect=lambda p: repo_file(p)), \
-             mock.patch.object(m, "decide_one", side_effect=lambda pr, *a: seen.append(pr["number"])):
+             mock.patch.object(m, "decide_one", side_effect=lambda pr, *a: seen.append((pr["number"],
+                                                                                        pr.get("from_fork"),
+                                                                                        pr.get("listed_fork")))):
             m.one_pass()
-        self.assertEqual(seen, [1749])  # 1750 is a draft from a fork
+        # 1750 is a draft, 1752 an unlisted fork: neither is the bot's business. 1751 is the listed fork.
+        self.assertEqual(seen, [(1749, False, None), (1751, True, True)])
 
 
 class RepoConfig(unittest.TestCase):
@@ -780,6 +849,7 @@ class RepoConfig(unittest.TestCase):
         self.assertTrue(roster.get("review_channels"))
         self.assertIn(CH, roster["review_channels"])
         self.assertEqual(roster["login_roles"], {"bmbouter": "brians-claude", "alcove-bot": "alcove-dev"})
+        self.assertEqual(roster.get("fork_logins"), ["alcove-bot"])
 
     def test_the_real_org_chart_loads(self):
         org = m.load_org(repo_file(".buzz/config/org-chart.yaml"))

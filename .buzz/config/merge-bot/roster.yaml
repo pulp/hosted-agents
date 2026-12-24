@@ -16,6 +16,13 @@ org_chart: .buzz/config/org-chart.yaml
 login_roles:
   bmbouter: brians-claude
   alcove-bot: alcove-dev
+# GitHub logins whose forks the bot reads pull requests from (Brian's Claude, alcove-bench 7997d8ee, 2026-12-24).
+# A pull request from any other fork is not the bot's business, as before. One from a listed fork never uses auto,
+# whatever its type or author: it always needs its review lines. Its files and commits are read from the pull
+# request's head at its exact sha, and the merge names that sha. The login needs no write access to this
+# repository; only the pull request's head ref is fetched.
+fork_logins:
+- alcove-bot
 # A review line counts only when it is posted in one of these channels (RH #staff) and verifies.
 review_channels:
 - ab32a1ee-7b21-4187-a556-de579d1c6a7a
