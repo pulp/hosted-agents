@@ -17,6 +17,9 @@
 people: &people [brian, dkliban, ddebrito, brians-claude]
 approvers: &approvers [brian, dkliban, ddebrito, brians-claude]
 auto: &auto [brian, dkliban, ddebrito, cos-rh]
+# The definition type's review roles: the approvers plus cos-rh as standing
+# reviewer for alcove-dev's work (Brian's yes, 2026-12-24, staff d95a62cc).
+definition_reviewers: &definition_reviewers [brian, dkliban, ddebrito, brians-claude, cos-rh]
 types:
 # Enforcement: the bot, its config, the org chart, its build and deploy, the auditor that checks everyone, the
 # promise-watcher whose verified and unblocked posts the bot and the agents act on, and every workflow that builds
@@ -57,10 +60,13 @@ types:
   review: {roles: *approvers}
 # Agent definitions cos-rh owns: charters, heartbeats, skills and benchmarks. The trust parts of a charter are
 # descriptive; the mechanical trust controls (agent.yaml keys, auth tags, who may approve) are the trust type above.
+# cos-rh's review lines count here (Brian's yes, 2026-12-24, staff d95a62cc): it is the standing reviewer for
+# alcove-dev's work. A line never approves a pull request from its own role, so cos-rh's line never approves its own
+# pull requests, and trust, deploy and enforcement above keep their people-only review.
 - name: definition
   paths: [.buzz/agents/**, .buzz/benchmarks/**]
   auto: *auto
-  review: {roles: *approvers}
+  review: {roles: *definition_reviewers}
 - name: docs
   paths: [.buzz/*.md, .buzz/**/README.md]
   auto: *auto

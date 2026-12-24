@@ -10,8 +10,12 @@ org_chart: .buzz/config/org-chart.yaml
 #   mapping, no override). cos-rh merges its own .buzz/ pull requests by hand, and on every type the bot does cover,
 #   cos-rh's role is in no author_alone list, so nothing from this login merges alone and cos-rh's own line cannot
 #   approve it.
+# - alcove-bot: alcove-dev pushes as alcove-bot on github.com (its charter, Vault version 2, 2026-12-22). The org
+#   chart's alcove-dev role lists no github login, so this mapping makes its hosted-agents pull requests count as
+#   alcove-dev's role, which cos-rh's review lines approve (Brian's yes, 2026-12-24, staff d95a62cc).
 login_roles:
   bmbouter: brians-claude
+  alcove-bot: alcove-dev
 # A review line counts only when it is posted in one of these channels (RH #staff) and verifies.
 review_channels:
 - ab32a1ee-7b21-4187-a556-de579d1c6a7a
