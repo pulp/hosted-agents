@@ -1,0 +1,16 @@
+# alcove-promoter state volume, prepared by cos-rh (2026-12-24). Maintained by
+# hand like the other post-gm-rh manifests. The promoter's state file
+# (state.json: per-release phases, holds and owed wakes) survives pod restarts
+# here; a restart never promotes twice and never skips the tests.
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: alcove-promoter-state
+  labels:
+    app: alcove-promoter
+spec:
+  accessModes:
+  - ReadWriteOnce
+  resources:
+    requests:
+      storage: 1Gi

@@ -544,6 +544,23 @@ class Deployment(unittest.TestCase):
             self.assertRegex(image, r"@sha256:[0-9a-f]{64}\Z")
         self.assertRegex(image, r"\Aghcr\.io/pulp/merge-bot-rh@sha256:[0-9a-f]{64}\Z")  # pinned from v0.1.0 on
 
+    def test_the_promoter_deployment_runs_in_rehearsal_only(self):
+        # Until the first real deploy is approved the promoter pod rehearses:
+        # every read against the real endpoints, every write printed, none
+        # performed. The switch to real writes is its own pull request with
+        # two review lines, and it must visibly remove this test together
+        # with the -rehearse args (Brian's Claude, alcove-bench 3254bea6,
+        # 2026-12-24).
+        doc = m.yaml.safe_load(repo_file("deploy/buzz-agents/alcove-promoter-deployment.yaml"))
+        container = doc["spec"]["template"]["spec"]["containers"][0]
+        self.assertIn("-rehearse", container["args"])
+        self.assertRegex(container["image"], r"\Aghcr\.io/pulp/alcove-promoter@sha256:[0-9a-f]{64}\Z")
+        # One replica, Recreate: never two promoters at once.
+        self.assertEqual(doc["spec"]["replicas"], 1)
+        self.assertEqual(doc["spec"]["strategy"]["type"], "Recreate")
+        # No session or agent container next to it: the promoter is a plain program.
+        self.assertEqual(len(doc["spec"]["template"]["spec"]["containers"]), 1)
+
 
 class RawDiff(unittest.TestCase):
     def test_parse_raw(self):

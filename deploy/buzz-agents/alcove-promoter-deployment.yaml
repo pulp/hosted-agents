@@ -1,0 +1,104 @@
+# alcove-promoter: watches the product repo's releases and promotes each one to
+# staging through the app-interface fork path, runs the staging suite, and only
+# on green promotes to production. The code is .buzz/images/alcove-promoter;
+# this manifest is maintained by hand like the other post-gm-rh manifests.
+#
+# Rehearsal only until the first real deploy is approved (Brian's Claude,
+# alcove-bench 3254bea6, 2026-12-24): every start runs `promoter -rehearse`.
+# One full pass against the real endpoints: every read goes out, every write is
+# printed (with the deploy file diff) and none is performed, the state is a
+# scratch file removed on pass, and the process exits 0. DryRun is not an env
+# or config knob anyone can flip from outside: it is set only inside
+# Rehearse(), and every write method (GitLab branch, commit, MR, note, close;
+# GitHub commit status) returns at its DryRun chokepoint before any request is
+# built. The switch to real writes is its own pull request with two review
+# lines, and it must visibly remove the -rehearse args together with the
+# merge-bot test that holds them here.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: alcove-promoter
+  labels:
+    app: alcove-promoter
+  annotations:
+    qontract.recycle: 'true'
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app: alcove-promoter
+  template:
+    metadata:
+      labels:
+        app: alcove-promoter
+    spec:
+      serviceAccountName: default
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+      - name: promoter
+        # v0.1.0 (dd87a02e, PR 122 at af70542), registry digest. Pinned by
+        # digest, never a tag; a test enforces that.
+        image: ghcr.io/pulp/alcove-promoter@sha256:ea8ecbb93841b552254ec29885cf6e8e681905e05f8c2a6d4915ec4d5d8abc95
+        imagePullPolicy: IfNotPresent
+        args: ["-rehearse", "-config", "/etc/promoter/config.yaml"]
+        securityContext:
+          allowPrivilegeEscalation: false
+          capabilities:
+            drop:
+            - ALL
+        env:
+        # GitHub: the shared hosted-pulp-bot token (the identity this repo's
+        # agents share, Brian, 2026-12-01), read as this one key only. The
+        # promoter reads releases, tags, checks and release runs (public
+        # reads) and posts commit statuses on alcove-ai/alcove. Same access
+        # the people it works for hold, not narrower (agent-access-parity).
+        - name: GH_TOKEN
+          valueFrom:
+            secretKeyRef:
+              name: github-cos-rh
+              key: token
+        # GitLab: the hosted-pulp group bot token, the same identity PulpBot
+        # and alcove-dev use for app-interface branches. Reads the upstream
+        # deploy file and branch sha; the writes it would perform on the
+        # hosted-pulp fork (project 361934) are prints while rehearsing. One
+        # key only: no other key of that Secret is reachable from this spec.
+        - name: GITLAB_TOKEN
+          valueFrom:
+            secretKeyRef:
+              name: agent-alcove-dev
+              key: GITLAB_TOKEN
+        resources:
+          requests:
+            cpu: 50m
+            memory: 128Mi
+          limits:
+            cpu: 500m
+            memory: 512Mi
+        volumeMounts:
+        - name: state
+          mountPath: /var/lib/promoter
+        - name: config
+          mountPath: /etc/promoter
+          readOnly: true
+      volumes:
+      # The state file survives restarts (rehearsal writes only the scratch
+      # path; the real state starts with the first real pass). A restart
+      # never promotes twice and never skips the tests.
+      - name: state
+        persistentVolumeClaim:
+          claimName: alcove-promoter-state
+      # The real config (health URLs, project paths, start_after: v0.63.5,
+      # hold_production: true) lives only in this Secret, never in the public
+      # repo. Vault secret agent-alcove-promoter, written by Brian's Claude,
+      # synced into the namespace by an app-interface Secret sync MR; until
+      # that merges the pod waits FailedMount, like agent-alcove-dev did.
+      - name: config
+        secret:
+          secretName: agent-alcove-promoter
+          defaultMode: 0440
