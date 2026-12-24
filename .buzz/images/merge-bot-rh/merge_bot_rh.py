@@ -440,7 +440,68 @@ def merge_message(pr, d):
 
 # ---------- GitHub ----------
 
+APP_ID = os.environ.get("GITHUB_APP_ID", "")
+APP_INSTALLATION_ID = os.environ.get("GITHUB_APP_INSTALLATION_ID", "")
+APP_KEY_FILE = os.environ.get("GITHUB_APP_KEY_FILE", "/run/secrets/github/app-key")
+
+# A GitHub App's own identity (Brian's Claude's plan, staff c9915fbb, 2026-12-24): main on pulp/hosted-agents will
+# accept pushes only from this App, so no agent sharing the hosted-pulp-bot token can reach main by any route. Until
+# the App is installed and proven, the PAT stays as the fallback; once it works, the fallback goes (Brian's Claude:
+# keep the current token as the fallback until the App works, then remove it).
+_app_token_cache = (None, 0)
+
+
+def _b64url(data):
+    return base64.urlsafe_b64encode(data).rstrip(b"=").decode()
+
+
+def app_jwt(now=None):
+    """The RS256 JWT GitHub identifies an App by, signed with openssl (no crypto dependency in the image)."""
+    now = int(time.time()) if now is None else now
+    header = _b64url(json.dumps({"alg": "RS256", "typ": "JWT"}).encode())
+    claims = _b64url(json.dumps({"iat": now - 60, "exp": now + 600, "iss": APP_ID}).encode())
+    signing_input = f"{header}.{claims}".encode()
+    p = subprocess.run(["openssl", "dgst", "-sha256", "-sign", APP_KEY_FILE],
+                       input=signing_input, capture_output=True, timeout=30)
+    if p.returncode != 0:
+        raise RuntimeError(f"openssl could not sign the App JWT: {p.stderr.decode()[:200]}")
+    return f"{header}.{claims}.{_b64url(p.stdout)}"
+
+
+def app_token(now=None):
+    """A short-lived installation token from the App identity, or raises. Cached until a minute before expiry."""
+    global _app_token_cache
+    now = time.time() if now is None else now
+    tok, exp = _app_token_cache
+    if tok and now < exp:
+        return tok
+    req = urllib.request.Request(f"{API}/app/installations/{APP_INSTALLATION_ID}/access_tokens",
+                                 method="POST", data=b"",
+                                 headers={"Authorization": f"Bearer {app_jwt(int(now))}",
+                                          "Accept": "application/vnd.github+json",
+                                          "User-Agent": "merge-bot-rh"})
+    data, _ = _call(req)
+    body = json.loads(data)
+    tok = body["token"]
+    exp = None
+    if body.get("expires_at"):
+        try:
+            exp = time.mktime(time.strptime(body["expires_at"], "%Y-%m-%dT%H:%M:%SZ")) - 60
+        except ValueError:
+            pass
+    _app_token_cache = (tok, exp if exp else int(now) + 55 * 60)
+    return tok
+
+
 def token():
+    """The GitHub token: the App's installation token when the App is configured, else the PAT file. The App is the
+    plan; the PAT is the fallback until the App is proven, and a failure to get an App token falls back to it with a
+    log line rather than stopping merges (removing this fallback is its own change once the App works)."""
+    if APP_ID and APP_INSTALLATION_ID and os.path.isfile(APP_KEY_FILE):
+        try:
+            return app_token()
+        except Exception as e:  # noqa: BLE001 - any App failure means: use the fallback, keep merging
+            log(f"App token failed ({e}); using the fallback token file")
     with open(TOKEN_FILE) as f:
         return f.read().strip()
 

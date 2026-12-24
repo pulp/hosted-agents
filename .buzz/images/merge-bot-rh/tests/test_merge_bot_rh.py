@@ -8,6 +8,8 @@ import hashlib
 import io
 import json
 import os
+import shutil
+import subprocess
 import sys
 import unittest
 import urllib.error
@@ -786,6 +788,70 @@ class RepoConfig(unittest.TestCase):
         # brians-claude is above cos-rh (89074cb7); so are Dennis and Decko, to whom brians-claude reports.
         self.assertIn("brians-claude", m.above(org, "cos-rh"))
         self.assertIn("brians-claude", org["keys"].values())
+
+
+@unittest.skipUnless(shutil.which("openssl"), "needs the openssl CLI: CI's runner and the bot's image have it")
+class AppToken(unittest.TestCase):
+    """The App identity plan (staff c9915fbb, 2026-12-24): the App token when configured, the PAT as the
+    fallback until the App is proven, and a failure to get an App token must never stop merges."""
+
+    def setUp(self):
+        import tempfile
+        self.dir = tempfile.mkdtemp()
+        self.key = os.path.join(self.dir, "app-key")
+        p = subprocess.run(["openssl", "genrsa", "-out", self.key, "2048"], capture_output=True)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.pat = os.path.join(self.dir, "pat")
+        with open(self.pat, "w") as f:
+            f.write("ghp_fallbacktoken\n")
+        self.patches = [
+            mock.patch.object(m, "APP_ID", "123456"),
+            mock.patch.object(m, "APP_INSTALLATION_ID", "9876543"),
+            mock.patch.object(m, "APP_KEY_FILE", self.key),
+            mock.patch.object(m, "TOKEN_FILE", self.pat),
+            mock.patch.object(m, "_app_token_cache", (None, 0)),
+        ]
+        for p in self.patches:
+            p.start()
+        self.addCleanup(lambda: [p.stop() for p in self.patches])
+
+    def test_app_jwt_shape_and_signature(self):
+        now = 1798000000
+        jwt = m.app_jwt(now)
+        header, claims, sig = jwt.split(".")
+        self.assertEqual(m.json.loads(m.base64.urlsafe_b64decode(header + "===")),
+                         {"alg": "RS256", "typ": "JWT"})
+        c = m.json.loads(m.base64.urlsafe_b64decode(claims + "==="))
+        self.assertEqual(c["iss"], "123456")
+        self.assertEqual(c["exp"] - c["iat"], 660)  # 10 minutes plus the 60 s clock leeway
+        # PKCS#1 v1.5 signing is deterministic, so a second run must reproduce the same signature.
+        self.assertEqual(m.app_jwt(now), jwt)
+
+    def test_token_uses_the_installation_token(self):
+        calls = []
+
+        def fake_call(req):
+            calls.append(req.full_url)
+            self.assertIn("/app/installations/9876543/access_tokens", req.full_url)
+            return (m.json.dumps({"token": "ghs_installtoken", "expires_at": None}).encode(), {})
+
+        with mock.patch.object(m, "_call", fake_call):
+            self.assertEqual(m.token(), "ghs_installtoken")
+            # Cached: the second call makes no new HTTP request.
+            self.assertEqual(m.token(), "ghs_installtoken")
+        self.assertEqual(len(calls), 1)
+
+    def test_app_failure_falls_back_to_the_pat(self):
+        with mock.patch.object(m, "app_jwt", side_effect=RuntimeError("no key material")):
+            with mock.patch.object(m, "log") as logged:
+                self.assertEqual(m.token(), "ghp_fallbacktoken")
+        logged.assert_called_once()
+        self.assertIn("App token failed", logged.call_args[0][0])
+
+    def test_no_app_configured_uses_the_pat(self):
+        with mock.patch.object(m, "APP_ID", ""):
+            with mock.patch.object(m, "app_token", side_effect=AssertionError("must not be called")):
+                self.assertEqual(m.token(), "ghp_fallbacktoken")
 
 
 if __name__ == "__main__":

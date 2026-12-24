@@ -3,7 +3,7 @@
 FROM ghcr.io/block/buzz-sprig@sha256:40c2775f21bcf299a70bfa65a2f8bc604209855ecea170b3fdd195c665791f8f
 LABEL org.opencontainers.image.source=https://github.com/pulp/hosted-agents
 USER root
-RUN apk add --no-cache git python3 py3-yaml ca-certificates tzdata
+RUN apk add --no-cache git python3 py3-yaml ca-certificates tzdata openssl
 COPY merge_bot_rh.py /usr/local/bin/merge-bot-rh
 COPY entrypoint /usr/local/bin/merge-bot-rh-entrypoint
 RUN chmod 755 /usr/local/bin/merge-bot-rh /usr/local/bin/merge-bot-rh-entrypoint \
