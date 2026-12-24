@@ -43,6 +43,13 @@ types:
   paths: [.buzz/agents/*/agent.yaml, .buzz/agents/*/auth-tag, .buzz/agents/*/mcp.json,
           .buzz/images/agent-base/definition-env]
   review: {roles: *approvers}
+# The alcove promoter: a program that decides what reaches production, so it is never automatic, whatever the
+# author's role. alcove-dev writes it; the standing reviewer's line counts (Brian's yes, 2026-12-24, staff
+# d95a62cc), the approvers keep theirs, and its deployment manifest and pod config are the deploy type below:
+# people only. Until this type is live the promoter's pull requests stay drafts.
+- name: promoter
+  paths: [.buzz/images/alcove-promoter/**, .github/workflows/build-alcove-promoter.yml]
+  review: {roles: *definition_reviewers}
 # Image contents (their builds and deploys are enforcement and deploy, both above or below).
 - name: images
   paths: [.buzz/images/**]

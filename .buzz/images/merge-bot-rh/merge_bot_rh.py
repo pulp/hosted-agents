@@ -58,6 +58,7 @@ MARK = "<!-- merge-bot-rh -->"
 BUZZ_PATHS = (".buzz/*", "deploy/buzz-agents/*", "deploy/buzz-agents*",
               ".github/workflows/build-buzz-*", ".github/workflows/test-buzz-*",
               ".github/workflows/test-broker-stubs.yml", ".github/workflows/validate-experiments-state.yml",
+              ".github/workflows/build-alcove-promoter.yml",
               "tools/experiments/*", "tools/agents/*")
 
 
@@ -297,6 +298,41 @@ def counted_reviews(events, repo, number, sha, org, channels, now=None):
             continue
         seen.add(key)
         out.append({"role": role, "pubkey": key, "id": str(ev["id"]).lower()})
+    return out
+
+
+def email_roles(email, org):
+    """The org-chart roles behind a commit email. Agent commits carry <slug>@agents.pulpproject.org, which GitHub
+    maps to no login (author.login is null), so the role comes from the local part; every other address is matched
+    against the logins both sides of a plus could name: the noreply form is <id>+<login>, a personal tag is
+    <login>+<tag>, and the merge bot squashes as bmbouter+hosted-pulp-bot. Over-matching only drops a review line
+    (the bot merges less), so every match is returned."""
+    email = str(email or "").strip().lower()
+    local, _, domain = email.partition("@")
+    if domain == "agents.pulpproject.org":
+        return {local} if local in org["up"] else set()
+    out = set()
+    for login in filter(None, {local, local.partition("+")[0], local.partition("+")[2]}):
+        role = org["logins"].get(login)
+        if role:
+            out.add(role)
+    return out
+
+
+def commit_roles(pr, org):
+    """Every org-chart role that authored or committed inside the pull request, from the commits API. A review line
+    never approves a change its own role pushed commits to, whatever login opened the pull request (Brian's yes,
+    2026-12-24, staff d95a62cc): the author check alone only looks at who opened it."""
+    out = set()
+    for c in github_pages(f"/repos/{REPO}/pulls/{pr['number']}/commits"):
+        for login in (c.get("author") or {}).get("login"), (c.get("committer") or {}).get("login"):
+            if login:
+                role = org["logins"].get(str(login).lower())
+                if role:
+                    out.add(role)
+        info = c.get("commit") or {}
+        for email in (info.get("author") or {}).get("email"), (info.get("committer") or {}).get("email"):
+            out |= email_roles(email, org)
     return out
 
 
@@ -659,7 +695,18 @@ def decide_one(pr, org, channels, types, events, act, only):
     if events is None:
         events = review_events(channels)
     reviews = counted_reviews(events, REPO, pr["number"], pr["head"], org, channels)
+    dropped = []
+    if reviews:
+        # A review line never approves a change its own role authored or committed inside, whatever login opened
+        # the pull request (Brian's yes, 2026-12-24, staff d95a62cc). Only fetched when a line exists to drop.
+        in_commits = commit_roles(pr, org)
+        dropped = [r for r in reviews if r["role"] in in_commits]
+        if dropped:
+            reviews = [r for r in reviews if r["role"] not in in_commits]
     d = decide(pr, files, types, org, reviews)
+    if dropped and not d["merge"]:
+        d = {**d, "why": d["why"] + [f"not counted: a review line from {' and '.join(sorted(r['role'] for r in dropped))}"
+                                     ", its login or agent identity authored or committed in this pull request"]}
     if d["merge"] and d.get("checks") == "required":
         # An auto type merged without a line, so the tests are the gate: pending waits silently for the next
         # pass, a failure says so once, and only a pass reaches the merge.
