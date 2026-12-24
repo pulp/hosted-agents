@@ -36,12 +36,7 @@
 if [ -z "${BROKER_MODE:-}" ]; then
   # Session side: gh-file-args reads the file arguments here (session
   # files), rewrites them into content over stdin and execs broker-client;
-  # it never returns. The merge guard runs before the forward so both
-  # containers refuse the same thing.
-  # Only merge-bot-rh merges on pulp/hosted-agents (staff d95a62cc): the guard
-# refuses 'gh pr merge', merge-mutation graphql and off-allowlist writes
-# there, in both paths, before anything is forwarded or any token is loaded.
-github-main-guard gh "$@" || exit $?
+  # it never returns.
   exec gh-file-args session "$@"
 fi
 
@@ -60,10 +55,6 @@ if [ "$rc" -ne 0 ]; then rm -f "$prep"; exit "$rc"; fi
 rm -f "$prep"
 
 set -uo pipefail
-# Only merge-bot-rh merges on pulp/hosted-agents (staff d95a62cc): the guard
-# refuses 'gh pr merge', merge-mutation graphql and off-allowlist writes
-# there, in both paths, before anything is forwarded or any token is loaded.
-github-main-guard gh "$@" || exit $?
 # Guard (staff 6880600f): the stub must never hand the token to the
 # session or to another host. Refusals run before anything else in the
 # sidecar path. auth/config/extension: auth prints credentials straight

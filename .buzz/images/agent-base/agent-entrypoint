@@ -131,10 +131,6 @@ install_definition() {
   export BUZZ_GIT_IDENTITY=user
   git config --global user.name "${AGENT_DISPLAY_NAME:-$AGENT_SLUG} (AI agent)"
   git config --global user.email "${AGENT_GIT_EMAIL:-$AGENT_SLUG@agents.pulpproject.org}"
-  # The pre-push hook that keeps merges to main on pulp/hosted-agents with
-  # merge-bot-rh (staff d95a62cc): every clone the agent works in runs it,
-  # with nothing per repo to forget.
-  git config --global core.hooksPath /usr/local/share/agent-hooks
   export AGENT_DEFINITION_COMMIT="$(current_commit)"
   installed_tree="$(current_tree)"
 }

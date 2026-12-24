@@ -1,44 +1,167 @@
-#!/bin/bash
-# audit-merge-commit: the auditor's code check that only merge-bot-rh merges
-# to main on pulp/hosted-agents (staff d95a62cc, 2026-12-24). Every
-# first-parent commit on main since yesterday whose subject is not a
-# merge-bot-rh merge is printed as a HAND MERGE line with its author and
-# subject: a person's merge is expected only while the bot itself is down,
-# and anything else is a finding to report. Warn mode: this lists, it never
-# blocks, and it exits 0 unless the clone itself fails, the same shape as
-# audit-approvals.
-#
-# One read only identity (auditor-rh): the repo is public, so the clone needs
-# no credential. It only reads.
-set -uo pipefail
+#!/usr/bin/env python3
+"""audit-merge-commit: the auditor's check that only merge-bot-rh merges to
+main on pulp/hosted-agents (staff d95a62cc, 2026-12-24; strengthened per
+Brian's Claude, event c9915fbb: a commit subject is text anyone with push
+access can write, so the check verifies what merge-bot-rh actually records,
+not the subject alone).
 
-repo=""
-tmp=""
-if [ "${1:-}" = SKIPCLONE ]; then
-  # Test hook: use the repo directory named by $2 (run from its parent) instead
-  # of cloning, so the test suite can exercise the log reading offline.
-  repo=${2:?SKIPCLONE needs a repo dir}
-else
-  tmp=$(mktemp -d) || { echo "hosted-agents: no tmp dir"; exit 1; }
-  # A timeout so a hung clone fails the check (reported as CHECK FAILED)
-  # instead of blocking the daily audit forever.
-  if ! timeout 120 git clone --quiet https://github.com/pulp/hosted-agents.git "$tmp/hosted-agents" 2>/dev/null; then
-    rm -rf "$tmp"; echo "CHECK FAILED (hosted-agents): clone failed or timed out"; exit 1
-  fi
-  repo="$tmp/hosted-agents"
-fi
-rev=origin/main
-[ "${1:-}" = SKIPCLONE ] && rev=HEAD  # a test repo has no origin/main
-out=$(cd "$repo" && git log --first-parent --since=yesterday \
-        --format='%H%x09%an%x09%s' "$rev" 2>/dev/null)
-[ -n "$tmp" ] && rm -rf "$tmp"
-status=0
-while IFS=$'\t' read -r sha author subject; do
-  [ -n "${sha:-}" ] || continue
-  case $subject in
-    "merge-bot-rh merged #"*) : ;;
-    *) echo "HAND MERGE: $sha $author $subject"; status=1 ;;
-  esac
-done <<< "$out"
-[ $status -eq 0 ] && echo "main merges: every first-parent commit since yesterday is a merge-bot-rh merge"
-exit 0
+For every first-parent commit on main since yesterday it checks the whole
+merge record merge-bot-rh leaves behind:
+
+  - the subject is "merge-bot-rh merged #<n> at <head sha> (#<n>)";
+  - the body carries the "Merged-by: merge-bot-rh" trailer, the Change types
+    line, and a "Review-events:" line;
+  - when Review-events names event ids, every one of them resolves to a real
+    message in the relay (#staff) whose first line is a review line naming
+    this pull request and this head sha: only a key on the org chart can post
+    that, and the relay carries only signature-verified events, so a hand
+    merge cannot forge it;
+  - when Review-events is "none", the body must say why no review was needed
+    ("Reviews: none required (auto, checks passed)").
+
+Anything else is printed as a HAND MERGE line with the reason. Warn mode:
+this lists, it never blocks, and it exits 0 unless the clone or the relay
+lookup itself fails (CHECK FAILED), the same shape as audit-approvals.
+
+One read only identity (auditor-rh): the repo is public, so the clone needs
+no credential, and the relay lookups use the auditor's own membership. It
+only reads.
+
+Test hook: `audit-merge-commit SKIPCLONE <dir>` audits <dir> instead of
+cloning (run from its parent, logs against HEAD), and BUZZ_BIN=echo makes
+the relay lookup a no-op stub for the offline tests.
+"""
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+
+REPO = "pulp/hosted-agents"
+STAFF_CHANNEL = os.environ.get(
+    "STAFF_CHANNEL", "ab32a1ee-7b21-4187-a556-de579d1c6a7a")
+BUZZ = os.environ.get("BUZZ_BIN", "buzz")
+REVIEW_LIMIT = os.environ.get("REVIEW_LIMIT", "500")
+CLONE_TIMEOUT_S = 120
+
+# merge_message() in merge_bot_rh.py writes these; the shapes are load-bearing.
+SUBJECT_RE = re.compile(
+    r"^merge-bot-rh merged #(?P<n>[0-9]+) at (?P<sha>[0-9a-f]{40}) \(#\1\)$")
+REVIEW_LINE_RE = re.compile(
+    r"^review: (?P<repo>\S+)#(?P<n>[0-9]+) (?P<sha>[0-9a-f]{40}) approve$")
+
+
+def die_check_failed(why):
+    print(f"CHECK FAILED (hosted-agents): {why}")
+    sys.exit(1)
+
+
+def relay_events():
+    """Id -> first content line of every recent message in the staff channel."""
+    try:
+        p = subprocess.run(
+            [BUZZ, "messages", "get", "--channel", STAFF_CHANNEL,
+             "--limit", REVIEW_LIMIT],
+            capture_output=True, text=True, timeout=120)
+    except (subprocess.TimeoutExpired, OSError) as e:
+        die_check_failed(f"buzz messages get failed: {e}")
+    if p.returncode != 0:
+        die_check_failed(f"buzz messages get failed: {p.stderr.strip()}")
+    if not (p.stdout or "").strip():
+        return {}
+    try:
+        events = json.loads(p.stdout or "[]")
+    except json.JSONDecodeError as e:
+        die_check_failed(f"buzz messages get output unreadable: {e}")
+    out = {}
+    for ev in events:
+        first = (ev.get("content") or "").splitlines()[0:1]
+        out[str(ev.get("id", "")).lower()] = first[0] if first else ""
+    return out
+
+
+def check_commit(sha, author, raw_body, events):
+    """(subject, reason) where reason is None when merge-bot-rh recorded it."""
+    raw_body = (raw_body or "").replace("\r", "")
+    lines = [l for l in raw_body.split("\n")]
+    subject = lines[0] if lines else ""
+    m = SUBJECT_RE.match(subject)
+    if not m:
+        return subject, "subject is not a merge-bot-rh merge"
+    body = "\n".join(lines[1:])
+    if "Merged-by: merge-bot-rh" not in body:
+        return subject, "no Merged-by: merge-bot-rh trailer"
+    if "Change types:" not in body:
+        return subject, "no Change types line"
+    m_ev = re.search(r"^Review-events: (.*)$", body, re.MULTILINE)
+    if not m_ev:
+        return subject, "no Review-events line"
+    ids = [] if m_ev.group(1).strip() == "none" else m_ev.group(1).split()
+    if not ids:
+        if "Reviews: none required" not in body:
+            return subject, "no reviews and no none-required line"
+        return subject, None
+    for ev_id in ids:
+        first = events.get(ev_id.lower())
+        if first is None:
+            return subject, f"review event {ev_id[:16]} not found in the relay"
+        r = REVIEW_LINE_RE.match(first or "")
+        if not r or (r.group("repo"), r.group("n"), r.group("sha")) != (
+                REPO, m.group("n"), m.group("sha")):
+            return subject, f"review event {ev_id[:16]} is not a review line for #{m.group('n')} at {m.group('sha')}"
+    return subject, None
+
+
+def main(argv):
+    tmp = ""
+    if len(argv) >= 3 and argv[1] == "SKIPCLONE":
+        repo_dir = argv[2]
+    else:
+        tmp = tempfile.mkdtemp()
+        try:
+            subprocess.run(
+                ["git", "clone", "--quiet",
+                 f"https://github.com/{REPO}.git", f"{tmp}/hosted-agents"],
+                capture_output=True, timeout=CLONE_TIMEOUT_S, check=True)
+        except (subprocess.SubprocessError, OSError):
+            shutil.rmtree(tmp, ignore_errors=True)
+            die_check_failed("clone failed or timed out")
+        repo_dir = f"{tmp}/hosted-agents"
+
+    try:
+        events = relay_events()
+        log = subprocess.run(
+            ["git", "-C", repo_dir, "log", "--first-parent", "--since=yesterday",
+             "--format=%H%x1f%an%x1f%B%x1e", "HEAD" if not tmp else "origin/main"],
+            capture_output=True, text=True, timeout=60, check=True).stdout
+    except (subprocess.SubprocessError, OSError) as e:
+        shutil.rmtree(tmp, ignore_errors=True)
+        die_check_failed(f"git log failed: {e}")
+
+    findings = []
+    for record in log.split("\x1e"):
+        record = record.strip("\n")
+        if not record:
+            continue
+        try:
+            sha, author, raw_body = record.split("\x1f", 2)
+        except ValueError:
+            die_check_failed("git log record unreadable")
+        subject, reason = check_commit(sha, author, raw_body, events)
+        if reason:
+            findings.append(f"HAND MERGE: {sha} {author} [{reason}] {subject}")
+
+    if tmp:
+        shutil.rmtree(tmp, ignore_errors=True)
+    for line in findings:
+        print(line)
+    if not findings:
+        print("main merges: every first-parent commit since yesterday carries a "
+              "verified merge-bot-rh merge record")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))

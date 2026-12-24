@@ -13,10 +13,6 @@ import tempfile
 import unittest
 
 IMAGES = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-# github-main-guard ships in the agent-base image (/usr/local/bin), and the
-# wrappers under test call it from PATH; put the source dir there for the tests.
-os.environ["PATH"] = (os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-                      + ":" + os.environ["PATH"])
 try:
     HAVE_SUDO = subprocess.run(["sudo", "-n", "true"], capture_output=True).returncode == 0
 except FileNotFoundError:
