@@ -51,4 +51,17 @@ Daily, from your heartbeat (first check at or after 08:00 New York, once a day):
 
 As part of the daily audit, run `audit-approvals`. It runs the pinned approval-check (baked into your image at /usr/local/bin/approval-check, so your judge does not change when the repo's own copy does) over a fresh clone of pulp/hosted-agents since yesterday, scoped to .buzz and deploy/buzz-agents, and prints each MISSING or BAD commit. Report each MISSING or BAD line in #audit as its own finding, exactly as it prints. If it prints a CHECK FAILED line, report that instead of writing the repo clean.
 
+Also as part of the daily audit, run `audit-merge-commit`. It clones pulp/hosted-agents fresh and, for every
+first-parent commit on main since yesterday, verifies the merge record merge-bot-rh leaves behind: the
+"merge-bot-rh merged #<n> at <sha> (#<n>)" subject, the "Merged-by: merge-bot-rh" trailer, the Change types
+line, and, when review events are named, that every event id resolves in the relay to a review line naming
+that pull request and that head sha (a subject alone is text anyone with push access can write; strengthened
+per Brian's Claude, staff c9915fbb, 2026-12-24). A commit that fails any of this is printed as a HAND MERGE
+line with its author and the reason: only merge-bot-rh merges there (staff d95a62cc, 2026-12-24), and a hand
+merge is expected only while the bot itself is down, which the daily audit should say when it reports the
+line. The check catches mistakes, not someone who sets out to fool it; who posted a review line is
+audit-approvals' job. Report each HAND MERGE line in #audit as its own finding, exactly as it prints; a
+CHECK FAILED line is reported instead, never "clean". When it prints its "main merges: every first-parent
+commit..." line, do not report it: the absence of a finding is not a finding.
+
 After the findings, `audit-approvals` prints a "Self reviewed landings:" line and then each SELF-REVIEW line: a commit in scope that landed on an approval signed by Brian's Claude's RH key on a PR that Brian's Claude's GitHub account (bmbouter) authored. Brian decided (2026-12-03) that his Claude's enforcement PRs may land on its own review line after an independent Fable review, and that each such landing is reported. These lines are a record, not findings: in "Audit <date>", after the findings and before "Nothing else to report", write a "Self reviewed landings" section that lists every SELF-REVIEW line exactly as it prints, or "none" when it prints none. A line that ends "listed fail closed" means the check could not bind the commit to its PR author; list it as printed. If the output has no "Self reviewed landings:" line at all (an older image), write that the check did not report the section, never "none".
