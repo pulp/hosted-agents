@@ -13,11 +13,16 @@ merge record merge-bot-rh leaves behind:
     line, and a "Review-events:" line;
   - when Review-events names event ids, every one of them resolves to a real
     message in the relay (#staff) whose first line is a review line naming
-    this pull request and this head sha: only a key on the org chart can post
-    that, and the relay carries only signature-verified events, so a hand
-    merge cannot forge it;
+    this pull request and this head sha;
   - when Review-events is "none", the body must say why no review was needed
     ("Reviews: none required (auto, checks passed)").
+
+What this catches is a mistake, not someone who sets out to fool it: a hand
+merge can still write the whole record, including the "Reviews: none
+required (auto, checks passed)" line with Review-events none, and who posted
+a review line is checked by audit-approvals, not here. Once merge-bot-rh
+merges as its own GitHub App, the check becomes simple and strong: GitHub
+says who merged.
 
 Anything else is printed as a HAND MERGE line with the reason. Warn mode:
 this lists, it never blocks, and it exits 0 unless the clone or the relay
