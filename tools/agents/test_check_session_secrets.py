@@ -266,13 +266,12 @@ class BrokerContainer(unittest.TestCase):
 class RealDeployments(unittest.TestCase):
     """The checker over the repo's own deployments, as CI will run it.
 
-    The session rule reports the open phase 2 pins: cos-rh, pulpbot and
-    experiments-rh on main until those pins roll. auditor-rh's rewiring is
-    PR 93, so both its session violation and its missing broker container
-    are legitimate on either side of that merge and are not asserted here;
-    what must hold everywhere: no envFrom/projected/init-container violation
-    anywhere (no deployment uses those today), and no broker violation for
-    any other agent.
+    The session rule reports the open phase 2 pins: cos-rh (PR 92 pending)
+    and, until PR 161 merges, alcove-dev. auditor-rh is clean both ways
+    since PR 93 (broker container in, session mounts no Secret), so the
+    broker rule must now hold for every agent. What must hold everywhere:
+    no envFrom/projected/init-container violation anywhere (no deployment
+    uses those today).
     """
 
     def test_no_new_kinds_of_violation(self):
@@ -284,14 +283,13 @@ class RealDeployments(unittest.TestCase):
                      if "envFrom" in l or "projected" in l or "init container" in l]
         self.assertEqual(new_kinds, [])
 
-    def test_broker_rule_clean_outside_auditor_rh(self):
+    def test_broker_rule_clean(self):
         proc = subprocess.run(
             [sys.executable, os.path.join(HERE, "check-session-secrets.py"),
              "--checks", "broker"], capture_output=True, text=True)
         lines = [l for l in proc.stdout.splitlines() if l.startswith("FAIL")]
-        others = [l for l in lines if "auditor-rh" not in l]
-        self.assertEqual(others, [],
-                         "a deployment outside auditor-rh lost its broker container")
+        self.assertEqual(lines, [],
+                         "a deployment lost its broker container")
 
 
 if __name__ == "__main__":
