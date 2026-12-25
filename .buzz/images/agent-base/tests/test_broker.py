@@ -12,6 +12,7 @@ import os
 import subprocess
 import sys
 import threading
+import time
 import unittest
 import urllib.request
 
@@ -139,6 +140,56 @@ class ExecTest(unittest.TestCase):
             env=dict(os.environ, BROKER_PORT=str(self.server.port)))
         self.assertEqual(proc.returncode, 0)
         self.assertEqual(proc.stdout, b"in through the stub\n")
+
+    def client_env(self):
+        # Shrunk stdin timeout so the hang test fails in a second, not ten.
+        return dict(os.environ, BROKER_PORT=str(self.server.port),
+                    BROKER_STDIN_TIMEOUT="1")
+
+    def test_client_stdin_open_and_silent_errors(self):
+        # The hang the fix exists for: stdin is a pipe nobody writes to and
+        # nobody closes. The client must error out, never wait for EOF and
+        # never send an empty body as if the caller had none.
+        proc = subprocess.Popen(
+            [sys.executable, os.path.join(BASE, "broker-client"), "cat", "-"],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE, env=self.client_env())
+        # Keep proc.stdin open (communicate() would close it and fake an EOF),
+        # and block on stderr until the client gives up and exits on its own.
+        try:
+            err = proc.stderr.read()
+            proc.wait(timeout=10)
+        except Exception:
+            proc.kill()
+            raise
+        finally:
+            proc.stdin.close()
+        self.assertEqual(proc.returncode, 2)
+        self.assertIn(b"stdin is still open, add </dev/null", err)
+        self.assertEqual(proc.stdout.read(), b"")
+
+    def test_client_stdin_slow_with_data_succeeds(self):
+        # A slow writer is legitimate: bytes arrive inside the timeout, so the
+        # call proceeds and reads to the end exactly as before the fix.
+        proc = subprocess.Popen(
+            [sys.executable, os.path.join(BASE, "broker-client"), "cat", "-"],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE, env=self.client_env())
+        proc.stdin.write(b"late but present\n")
+        proc.stdin.flush()
+        time.sleep(0.3)
+        out, err = proc.communicate(timeout=10)
+        self.assertEqual(proc.returncode, 0, err)
+        self.assertEqual(out, b"late but present\n")
+
+    def test_client_stdin_closed_succeeds(self):
+        # </dev/null and a closed pipe: EOF at once, empty stdin, no error.
+        with open(os.devnull, "rb") as devnull:
+            proc = subprocess.run(
+                [sys.executable, os.path.join(BASE, "broker-client"), "cat", "-"],
+                stdin=devnull, capture_output=True, env=self.client_env())
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(proc.stdout, b"")
 
 
 class SpawnTest(unittest.TestCase):

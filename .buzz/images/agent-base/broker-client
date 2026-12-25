@@ -24,13 +24,17 @@ not a fallback to reading some local file (there is none to read).
 import base64
 import json
 import os
-import socket
+import select
 import sys
 import urllib.request
 
 HOST = os.environ.get("BROKER_HOST", "127.0.0.1")
 PORT = int(os.environ.get("BROKER_PORT", "8787"))
 MAX_STDIN = 10 * 1024 * 1024
+# A backgrounded wrapper whose stdin nobody ever writes to must fail loudly
+# instead of hanging on EOF that never comes. 10s in production; the tests
+# shrink it through the environment.
+STDIN_TIMEOUT = float(os.environ.get("BROKER_STDIN_TIMEOUT", "10"))
 
 
 def die(msg):
@@ -60,9 +64,19 @@ def post(path, obj):
 
 
 def read_stdin():
-    """The caller's stdin, forwarded as the wrapper's stdin."""
+    """The caller's stdin, forwarded as the wrapper's stdin.
+
+    Reading to EOF hangs forever when the caller backgrounded the wrapper and
+    left stdin open, so a pipe that stays silent for STDIN_TIMEOUT seconds is
+    an error, never an empty body: die rather than guess. Once a byte arrives
+    (or EOF, which select reports at once) read to the end as before.
+    """
     if sys.stdin.isatty() or sys.stdin is None:
         return b""
+    fd = sys.stdin.fileno()
+    ready, _, _ = select.select([fd], [], [], STDIN_TIMEOUT)
+    if not ready:
+        die("stdin is still open, add </dev/null")
     data = sys.stdin.buffer.read(MAX_STDIN + 1)
     if len(data) > MAX_STDIN:
         die("stdin too large")
