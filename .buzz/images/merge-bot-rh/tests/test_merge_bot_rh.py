@@ -260,8 +260,9 @@ class Decide(unittest.TestCase):
 
 
 class AutoMerge(unittest.TestCase):
-    """An auto merge waits for the head sha's check runs: pending waits silently for the next pass, a failure says
-    so once, and only a pass reaches the merge (staff a9878ceb: routine changes merge as soon as tests pass)."""
+    """Every merge waits for the head sha's check runs: pending waits silently for the next pass, a failure says
+    so once, and only a pass reaches the merge (staff a9878ceb for auto types, staff f7e854e9 for every type, after
+    PR 177 merged while its own test job was still running)."""
 
     def setUp(self):
         self.calls, self.comments = [], []
@@ -274,14 +275,20 @@ class AutoMerge(unittest.TestCase):
             x.start()
             self.addCleanup(x.stop)
 
-    def run_with(self, runs):
-        def github(method, path, body=None):
-            self.calls.append((method, path))
-            if path == f"/repos/{m.REPO}/commits/{SHA}/check-runs":
-                return {"check_runs": runs}
-            raise AssertionError(f"unexpected call {method} {path}")
-        with mock.patch.object(m, "github", side_effect=github):
-            m.decide_one(pr(), ORG, [CH], TYPES, [], True, None)
+    def run_with(self, runs, fs=".buzz/agents/pulpbot/charter.md", events=()):
+        if isinstance(fs, str):
+            fs = files(fs)
+        m.changed_files.return_value = fs
+        # A reviewed pull request checks its commits for the author's own role (a line never approves its own commits);
+        # these tests never mix the two, so the author is the only committer.
+        with mock.patch.object(m, "commit_roles", return_value=set()):
+            def github(method, path, body=None):
+                self.calls.append((method, path))
+                if path == f"/repos/{m.REPO}/commits/{SHA}/check-runs":
+                    return {"check_runs": runs}
+                raise AssertionError(f"unexpected call {method} {path}")
+            with mock.patch.object(m, "github", side_effect=github):
+                m.decide_one(pr(), ORG, [CH], TYPES, list(events), True, None)
 
     def test_pending_waits_silently_for_the_next_pass(self):
         self.run_with([{"name": "test-buzz-merge-bot-rh", "status": "in_progress", "conclusion": None}])
@@ -297,6 +304,27 @@ class AutoMerge(unittest.TestCase):
     def test_a_pass_merges(self):
         self.run_with([{"name": "test-buzz-merge-bot-rh", "status": "completed", "conclusion": "success"}])
         self.assertEqual(self.comments, [])
+
+    def test_a_reviewed_change_with_a_pending_check_does_not_merge(self):
+        # A promoter change (deploy path, needs review lines) with its test job still running stays open, even with
+        # the line there (staff f7e854e9: PR 177 merged mid-test before this rule).
+        self.run_with([{"name": "test", "status": "in_progress", "conclusion": None}],
+                      fs="deploy/buzz-agents/pulpbot-deployment.yaml", events=[review("brian")])
+        self.assertEqual(self.comments, [])
+        self.assertFalse(any(c[0] == "merge" for c in self.calls))
+
+    def test_a_reviewed_change_with_a_failed_check_does_not_merge_and_says_so(self):
+        self.run_with([{"name": "test", "status": "completed", "conclusion": "failure"}],
+                      fs="deploy/buzz-agents/pulpbot-deployment.yaml", events=[review("brian")])
+        self.assertEqual(len(self.comments), 1)
+        self.assertIn("failing checks", self.comments[0][2])
+        self.assertFalse(any(c[0] == "merge" for c in self.calls))
+
+    def test_a_reviewed_change_merges_once_all_checks_pass(self):
+        self.run_with([{"name": "test", "status": "completed", "conclusion": "success"}],
+                      fs="deploy/buzz-agents/pulpbot-deployment.yaml", events=[review("brian")])
+        self.assertEqual(self.comments, [])
+        self.assertTrue(any(c[0] == "merge" for c in self.calls))
         self.assertEqual(self.calls[-1][0], "merge")
 
     def test_no_check_runs_at_all_is_a_pass(self):
@@ -378,7 +406,12 @@ class CommitConflict(unittest.TestCase):
             self.addCleanup(x.stop)
 
     def run_with_commits(self, commits, events, author="alcove-bot"):
-        with mock.patch.object(m, "github_pages", return_value=commits):
+        def github(method, path, body=None):
+            if path == f"/repos/{m.REPO}/commits/{SHA}/check-runs":
+                return {"check_runs": [{"name": "test", "status": "completed", "conclusion": "success"}]}
+            raise AssertionError(f"unexpected call {method} {path}")
+        with mock.patch.object(m, "github", side_effect=github), \
+             mock.patch.object(m, "github_pages", return_value=commits):
             return m.decide_one(pr(author=author), ORG, [CH], TYPES, events, True, None)
 
     @staticmethod
