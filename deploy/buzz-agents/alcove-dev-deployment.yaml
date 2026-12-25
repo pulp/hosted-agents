@@ -186,7 +186,7 @@ spec:
         - name: TRANSCRIPTS_ROOT
           value: /state
         - name: BROKER_TOOLS
-          value: gh,git-credential-broker,glab,alcove,oc-ro
+          value: gh,git-credential-broker,glab,alcove,oc-ro,reach-selftest
         resources:
           requests:
             cpu: 100m

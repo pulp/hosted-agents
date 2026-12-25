@@ -87,7 +87,7 @@ if [ "$jira_cred" = yes ]; then
   # Bounded like every other probe, so a stalled server cannot wedge the run.
   if out="$(timeout 30 jira-selftest 2>&1)"; then
     jira_proof="$(printf '%s' "$out" | grep -o 'PASS: .*' | tail -1)"
-    [ -n "$jira_proof" ] || jira_proof="jira-selftest PASS"
+    [ -n "$jira_proof" ] || jira_proof="unknown: jira-selftest exited 0 without a PASS line"
   else
     jira_proof="$(printf '%s' "$out" | tail -1)"
   fi
@@ -103,7 +103,11 @@ gh_code="$(http_code https://api.github.com/)"
 gh_proof=""
 if [ "$gh_cred" = yes ] && command -v gh >/dev/null; then
   if out="$(timeout 30 gh api repos/pulp/hosted-agents --jq .full_name 2>&1)"; then
-    gh_proof="gh api repos/pulp/hosted-agents: $out"
+    if [ -n "$out" ]; then
+      gh_proof="gh api repos/pulp/hosted-agents: $out"
+    else
+      gh_proof="unknown: gh api exited 0 with no output"
+    fi
   else
     gh_proof="$(printf '%s' "$out" | tail -1)"
   fi
@@ -119,7 +123,7 @@ gl_code="$(http_code https://gitlab.cee.redhat.com/users/sign_in)"
 gl_proof=""
 if [ "$gl_cred" = yes ] && command -v glab >/dev/null; then
   if out="$(timeout 30 env GITLAB_HOST=gitlab.cee.redhat.com glab api user 2>&1 | jq -r .username 2>/dev/null)"; then
-    [ -n "$out" ] && gl_proof="glab api user: $out" || gl_proof="glab api user returned no username"
+    [ -n "$out" ] && gl_proof="glab api user: $out" || gl_proof="unknown: glab api user exited 0 with no username"
   else
     gl_proof="$(timeout 30 env GITLAB_HOST=gitlab.cee.redhat.com glab api user 2>&1 | tail -1)"
   fi
@@ -138,15 +142,23 @@ if [ "$sumo_cred" = yes ] && command -v sumo-search >/dev/null; then
   # real search: an empty window still proves the API, auth and job path work.
   # stderr is captured too, so a failure shows the HTTP status and Sumo's own
   # code and message, plus the sha256 comparison aid.
-  if out="$(sumo-search --from -5m --timeout 60 <<'EOF' 2>&1
+  # stderr goes to its own file (staff ef6d3a00, fault 2): mixing it into
+  # stdout breaks the jq read of the result; it is shown only on failure.
+  errf="$(mktemp "${TMPDIR:-/tmp}/sumo-selftest.XXXXXX")"
+  if out="$(sumo-search --from -5m --timeout 60 2>"$errf" <<'EOF'
 _index=rh_akamai | count
 EOF
 )"; then
-    n="$(printf '%s' "$out" | jq -r '.total // "?"' 2>/dev/null)"
-    sumo_proof="sumo-search count over 5 minutes of _index=rh_akamai: total $n"
+    n="$(printf '%s' "$out" | jq -r '.total // empty' 2>/dev/null)"
+    if [ -n "$n" ]; then
+      sumo_proof="sumo-search count over 5 minutes of _index=rh_akamai: total $n"
+    else
+      sumo_proof="unknown: the search succeeded but the count was unreadable: $(printf '%s' "$out" | tail -c 120)"
+    fi
   else
-    sumo_proof="sumo-search failed: $(printf '%s' "$out" | tail -1)"
+    sumo_proof="sumo-search failed: $(tail -1 "$errf")"
   fi
+  rm -f "$errf"
 else
   sumo_proof="skipped: no credential"
 fi
@@ -175,8 +187,12 @@ for cluster in pulp-prod pulp-prod-workers pulp-stage pulp-stage-workers; do
   oc_proof=""
   if [ "$oc_cred" = yes ] && command -v oc-ro >/dev/null; then
     if out="$(timeout 30 oc-ro "$cluster" get pods -o name 2>&1)"; then
-      n="$(printf '%s' "$out" | grep -c '^pod/' )"
-      oc_proof="oc-ro $cluster get pods -o name: $n pod(s)"
+      if [ -n "$(printf '%s' "$out" | tr -d '[:space:]')" ]; then
+        n="$(printf '%s' "$out" | grep -c '^pod/')"
+        oc_proof="oc-ro $cluster get pods -o name: $n pod(s)"
+      else
+        oc_proof="unknown: oc-ro $cluster exited 0 with no output"
+      fi
     else
       oc_proof="oc-ro $cluster get pods failed: $(printf '%s' "$out" | tail -1)"
     fi
@@ -199,7 +215,11 @@ cw_proof=""
 if [ "$cw_cred" = yes ] && command -v cloudwatch-logs >/dev/null; then
   if out="$(cloudwatch-logs describe-log-groups --log-group-name-prefix crcp01ue1 --max-items 1 2>/dev/null)"; then
     n="$(printf '%s' "$out" | jq -r '.logGroups | length' 2>/dev/null)"
-    cw_proof="cloudwatch-logs describe-log-groups on crcp01ue1 prefix: $n group(s)"
+    if [ -n "$n" ]; then
+      cw_proof="cloudwatch-logs describe-log-groups on crcp01ue1 prefix: $n group(s)"
+    else
+      cw_proof="unknown: cloudwatch-logs answered but the count was unreadable"
+    fi
   else
     cw_proof="cloudwatch-logs describe-log-groups failed"
   fi

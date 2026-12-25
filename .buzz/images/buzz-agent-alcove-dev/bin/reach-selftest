@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # reach-selftest: prove, one table at a time, what alcove-dev can and cannot
-# reach. For every system in its image (the staging Alcove Bridge, GitHub,
+# reach. For every system in its image (the Alcove production Bridge, GitHub,
 # GitLab, and the single-cluster standing read-only OpenShift token) it reports
 # three facts, never a secret value: is the credential mounted, is the host
 # reachable through the pod's egress, and does one harmless read succeed (or
@@ -95,10 +95,14 @@ if [ "$al_cred" = yes ]; then
   fi
   if command -v alcove >/dev/null; then
     if out="$(timeout 30 alcove agents list 2>&1)"; then
-      n="$(printf '%s' "$out" | jq -r 'if type == "array" then length else null end' 2>/dev/null)"
-      [ -n "$n" ] && [ "$n" != "null" ] \
-        && al_proof="alcove agents list: $n agent(s)" \
-        || al_proof="alcove agents list: ok"
+      # Only a readable JSON list is a pass (staff ef6d3a00, fault 3): any
+      # other answer, a login page included, is unknown.
+      n="$(printf '%s' "$out" | jq -r 'if type == "array" then (length | tostring) else empty end' 2>/dev/null)"
+      if [ -n "$n" ]; then
+        al_proof="alcove agents list: $n agent(s)"
+      else
+        al_proof="unknown: alcove agents list answered but not with a readable list: $(printf '%s' "$out" | tail -1)"
+      fi
     else
       al_proof="alcove agents list failed: $(printf '%s' "$out" | tail -1)"
     fi
@@ -108,7 +112,7 @@ if [ "$al_cred" = yes ]; then
 else
   al_proof="skipped: no credential"
 fi
-row "Alcove staging Bridge via alcove" "$al_cred" "$al_reach" "$al_proof"
+row "Alcove Bridge (production) via alcove" "$al_cred" "$al_reach" "$al_proof"
 
 # --- GitHub (github.com as alcove-bot) ----------------------------------------
 gh_cred=no
@@ -117,7 +121,11 @@ gh_code="$(http_code https://api.github.com/)"
 gh_proof=""
 if [ "$gh_cred" = yes ] && command -v gh >/dev/null; then
   if out="$(timeout 30 gh api repos/alcove-ai/alcove --jq .full_name 2>&1)"; then
-    gh_proof="gh api repos/alcove-ai/alcove: $out"
+    if [ -n "$out" ]; then
+      gh_proof="gh api repos/alcove-ai/alcove: $out"
+    else
+      gh_proof="unknown: gh api exited 0 with no output"
+    fi
   else
     gh_proof="$(printf '%s' "$out" | tail -1)"
   fi
@@ -133,7 +141,7 @@ gl_code="$(http_code https://gitlab.cee.redhat.com/users/sign_in)"
 gl_proof=""
 if [ "$gl_cred" = yes ] && command -v glab >/dev/null; then
   if out="$(timeout 30 env GITLAB_HOST=gitlab.cee.redhat.com glab api user 2>&1 | jq -r .username 2>/dev/null)"; then
-    [ -n "$out" ] && gl_proof="glab api user: $out" || gl_proof="glab api user returned no username"
+    [ -n "$out" ] && gl_proof="glab api user: $out" || gl_proof="unknown: glab api user exited 0 with no username"
   else
     gl_proof="$(timeout 30 env GITLAB_HOST=gitlab.cee.redhat.com glab api user 2>&1 | tail -1)"
   fi
@@ -143,7 +151,7 @@ fi
 row "GitLab, gitlab.cee.redhat.com as the hosted-pulp group bot" "$gl_cred" "HTTP $gl_code from gitlab.cee.redhat.com" "$gl_proof"
 
 # --- OpenShift (oc-ro, the single standing read-only ServiceAccount token) ----
-# pulp-stage-rosa (hcmais01ue1), where Alcove's staging runs: the read-only
+# pulp-stage-rosa (hcmais01ue1), the cluster Alcove's production runs on: the read-only
 # pulp-agents-readonly token is mounted and oc-ro holds it, get pods -o name is
 # the cheapest real read. Without a token the API server still answers (403),
 # which proves the route and TLS.
@@ -159,15 +167,19 @@ oc_cred=no
 oc_proof=""
 if [ "$oc_cred" = yes ] && command -v oc-ro >/dev/null; then
   if out="$(timeout 30 oc-ro pulp-stage-rosa get pods -o name 2>&1)"; then
-    n="$(printf '%s' "$out" | grep -c '^pod/')"
-    oc_proof="oc-ro pulp-stage-rosa get pods -o name: $n pod(s)"
+    if [ -n "$(printf '%s' "$out" | tr -d '[:space:]')" ]; then
+      n="$(printf '%s' "$out" | grep -c '^pod/')"
+      oc_proof="oc-ro pulp-stage-rosa get pods -o name: $n pod(s)"
+    else
+      oc_proof="unknown: oc-ro pulp-stage-rosa exited 0 with no output"
+    fi
   else
     oc_proof="oc-ro pulp-stage-rosa get pods failed: $(printf '%s' "$out" | tail -1)"
   fi
 else
   oc_proof="skipped: no token mounted"
 fi
-row "OpenShift pulp-stage-rosa via oc-ro (read only, staging verification)" "$oc_cred" "$oc_reach" "$oc_proof"
+row "OpenShift pulp-stage-rosa via oc-ro (read only, the cluster Alcove production runs on)" "$oc_cred" "$oc_reach" "$oc_proof"
 
 # --- assemble -----------------------------------------------------------------
 stamp="$(date -u '+%Y-%m-%d %H:%M UTC')"
