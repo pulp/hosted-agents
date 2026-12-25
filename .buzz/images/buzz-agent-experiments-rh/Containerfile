@@ -159,6 +159,7 @@ RUN chmod 0755 /usr/local/bin/experiments-entrypoint /usr/local/bin/sumo-search 
       /usr/local/bin/jira-mcp /usr/local/bin/jira-selftest /usr/local/bin/validate_state \
       /usr/local/bin/secret-guard /usr/local/bin/glab \
       /usr/local/bin/gh /usr/local/bin/gh-file-args \
+      /usr/local/bin/reach-selftest \
       /usr/local/bin/rds-pi /usr/local/bin/oc-ro \
  && chmod 0644 /opt/agent/managed-settings.json \
  && chmod -R go-w /opt/agent \

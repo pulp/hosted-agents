@@ -20,7 +20,16 @@
 # kind is "records" when the query aggregates, otherwise "messages"; rows are the field
 # maps with Sumo's internal bookkeeping fields dropped. The output is capped at 28000
 # bytes: rows that do not fit are dropped and truncated is true. Progress and errors go
-# to stderr.
+# to stderr. An API error reports the HTTP status and Sumo's own "code" and
+# "message" fields, never a header; a transport error reports curl's exit code and
+# message (the URL it names carries no credential).
+#
+#   sumo-search --print-cred-sha256
+#
+# One-time comparison aid (Brian's Claude, staff 57b48b43, 2026-12-25): print the
+# endpoint, the sha256 of the access ID and the sha256 of the access key, and exit
+# without running a search, so two agents' Secrets can be compared without anyone
+# reading the values. Not printed on a normal run; the logs do not need it.
 #
 # Where the credential can go: the API endpoint, ID and key are read from the mounted
 # Secret files at a literal path, never from the environment or the arguments, so a
@@ -56,17 +65,21 @@ read_secret() {
   tr -d '\r\n' < "$SEC/$1"
 }
 
-from_arg="-15m" to_arg="now" limit=100 timeout=240
+from_arg="-15m" to_arg="now" limit=100 timeout=240 print_sha=0
 while [ $# -gt 0 ]; do
-  [ $# -ge 2 ] || die "$1 needs a value"
   case "$1" in
-    --from)    from_arg="$2" ;;
-    --to)      to_arg="$2" ;;
-    --limit)   limit="$2" ;;
-    --timeout) timeout="$2" ;;
-    *) die "unknown argument '$1' (usage: sumo-search [--from T] [--to T] [--limit N] [--timeout S], query on stdin)" ;;
+    --print-cred-sha256) print_sha=1; shift ;;
+    --from|--to|--limit|--timeout)
+      [ $# -ge 2 ] || die "$1 needs a value"
+      case "$1" in
+        --from)    from_arg="$2" ;;
+        --to)      to_arg="$2" ;;
+        --limit)   limit="$2" ;;
+        --timeout) timeout="$2" ;;
+      esac
+      shift 2 ;;
+    *) die "unknown argument '$1' (usage: sumo-search [--from T] [--to T] [--limit N] [--timeout S] [--print-cred-sha256], query on stdin)" ;;
   esac
-  shift 2
 done
 case "$limit" in ''|*[!0-9]*) die "--limit must be a number" ;; esac
 case "$timeout" in ''|*[!0-9]*) die "--timeout must be a number of seconds" ;; esac
@@ -100,8 +113,11 @@ to_ms_v=$(to_ms "$to_arg") || exit 2
 [ "$from_ms" -lt "$to_ms_v" ] || die "--from must be before --to"
 [ $((to_ms_v - from_ms)) -le $((7 * 86400 * 1000)) ] || die "the window spans more than 7 days; narrow --from/--to"
 
-query="$(cat)"
-[ -n "${query//[[:space:]]/}" ] || die "no query on stdin"
+# --print-cred-sha256 is a one-shot comparison aid: no query, no search.
+if [ "$print_sha" -eq 0 ]; then
+  query="$(cat)"
+  [ -n "${query//[[:space:]]/}" ] || die "no query on stdin"
+fi
 
 endpoint=$(read_secret SUMO_API_URL) || exit 3
 access_id=$(read_secret SUMO_ACCESS_ID) || exit 3
@@ -115,6 +131,14 @@ base="${endpoint%/}"; base="${base%/v1}"; base="${base%/api}/api/v1"
 # The pair goes into a curl config string; refuse characters that would break its quoting.
 case "$access_id$access_key" in *'"'*|*'\'*) die "the Sumo access ID or key contains a quote or backslash; cannot pass it safely" ;; esac
 
+# Comparison aid (staff 57b48b43): the values stay in the Secret; only their
+# sha256 is ever printed, and only when asked, so the credentials of two
+# agents can be compared without reading them.
+if [ "$print_sha" -eq 1 ]; then
+  echo "sumo-search: endpoint ${endpoint#https://}, access id sha256 $(printf '%s' "$access_id" | sha256sum | cut -d' ' -f1), access key sha256 $(printf '%s' "$access_key" | sha256sum | cut -d' ' -f1)" >&2
+  exit 0
+fi
+
 work=$(umask 077; mktemp -d "${TMPDIR:-/tmp}/sumo-search.XXXXXX") || die "no temp dir"
 job_path=""
 cleanup() {
@@ -127,26 +151,46 @@ trap cleanup EXIT
 # the session cookies from job creation on every follow-up call, hence the cookie jar.
 sumo() {
   local method="$1" path="$2"; shift 2
+  local rc
   printf 'user = "%s:%s"\n' "$access_id" "$access_key" \
-    | curl -q -fsS --max-time 60 --connect-timeout 15 --cacert "$cafile" -K - \
+    | curl -q -sS --max-time 60 --connect-timeout 15 --cacert "$cafile" -K - \
         -b "$work/cookies" -c "$work/cookies" \
-        -H 'Accept: application/json' -X "$method" "$@" "$base$path"
+        -H 'Accept: application/json' -X "$method" "$@" "$base$path" \
+        -o "$work/resp" -w '%{http_code}' 2>"$work/curlerr"
+  rc=$?
+  [ $rc -eq 0 ] || { echo "sumo-search: curl failed on $method $path, exit $rc: $(cat "$work/curlerr" 2>/dev/null | tail -1)" >&2; return $rc; }
+  return 0
+}
+
+# api_error <what> <status>: explain a non-2xx answer on stderr. Prints the
+# HTTP status and, when the body is Sumo's error JSON, its "code" and
+# "message" fields; otherwise the first 300 bytes of the body. Never a
+# header, never a credential.
+api_error() {
+  local what="$1" status="$2" detail=""
+  detail=$(jq -r '"code: \(.code // .id // "-"), message: \(.message // ((.errors // []) | map(.message // tostring) | join("; ")))"' "$work/resp" 2>/dev/null)
+  if [ -z "$detail" ] || [ "$detail" = "code: -, message: " ]; then
+    detail="body: $(head -c 300 "$work/resp" 2>/dev/null | tr '\n\r' '  ')"
+  fi
+  echo "sumo-search: $what: HTTP $status, $detail" >&2
 }
 
 ( umask 077; jq -n --arg q "$query" --argjson f "$from_ms" --argjson t "$to_ms_v" \
     '{query:$q, from:$f, to:$t, timeZone:"UTC", byReceiptTime:false}' > "$work/body" ) \
   || die "could not build the request body"
 
-job=$(sumo POST /search/jobs -H 'Content-Type: application/json' --data @"$work/body") \
-  || { echo "sumo-search: could not create the search job (check reachability of the Sumo API and the credentials)" >&2; exit 4; }
-job_id=$(printf '%s' "$job" | jq -r '.id // ""')
+code=$(sumo POST /search/jobs -H 'Content-Type: application/json' --data @"$work/body") || exit 4
+case "$code" in 2*) : ;; *) api_error "could not create the search job" "$code"; exit 4 ;; esac
+job_id=$(jq -r '.id // ""' "$work/resp")
 [ -n "$job_id" ] || { echo "sumo-search: unexpected job response" >&2; exit 4; }
 job_path="/search/jobs/$job_id"
 echo "sumo-search: job $job_id created" >&2
 
 deadline=$(( $(date +%s) + timeout ))
 while :; do
-  status=$(sumo GET "$job_path") || { echo "sumo-search: could not read job status" >&2; exit 4; }
+  code=$(sumo GET "$job_path") || exit 4
+  case "$code" in 2*) : ;; *) api_error "could not read the status of job $job_id" "$code"; exit 4 ;; esac
+  status=$(cat "$work/resp")
   errs=$(printf '%s' "$status" | jq -r '(.pendingErrors // []) | join("; ")')
   [ -z "$errs" ] || { echo "sumo-search: search failed: $errs" >&2; exit 5; }
   state=$(printf '%s' "$status" | jq -r '.state // ""')
@@ -164,8 +208,9 @@ if [ "$records" -gt 0 ]; then kind=records total=$records; else kind=messages to
 
 if [ "$total" -gt 0 ]; then
   page=$(( total < limit ? total : limit ))
-  sumo GET "$job_path/$kind?offset=0&limit=$page" > "$work/rows" \
-    || { echo "sumo-search: could not fetch $kind" >&2; exit 4; }
+  code=$(sumo GET "$job_path/$kind?offset=0&limit=$page") || exit 4
+  case "$code" in 2*) : ;; *) api_error "could not fetch $kind of job $job_id" "$code"; exit 4 ;; esac
+  mv "$work/resp" "$work/rows"
 else
   echo '{}' > "$work/rows"
 fi

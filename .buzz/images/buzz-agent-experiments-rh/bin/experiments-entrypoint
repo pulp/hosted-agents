@@ -2,9 +2,11 @@
 # experiments-rh's entrypoint shim. Runs before the base agent-entrypoint to do
 # the git setup experiments-rh's session expects, then execs the base entrypoint,
 # which reads nsec and starts buzz-acp. Mirrors pulpbot-entrypoint minus the
-# Pulp-only pieces (no TBR netrc, no Glitchtip, no reach-selftest: experiments-rh
-# has no capabilities table to post, and its heartbeat note, not a boot self-test,
-# owns the clearance watch). Nothing here prints a secret value. Under the
+# Pulp-only pieces (no TBR netrc, no Glitchtip). Since 2026-12-25 the boot
+# self-test is PulpBot's pattern too: reach-selftest posts a capabilities table
+# to #experiments-bench (Brian's Claude, staff 57b48b43); the heartbeat note,
+# not a boot self-test, still owns the clearance watch. Nothing here prints a
+# secret value. Under the
 # secret-broker split (leak-proofing, 2026-12-14) the session holds no standing
 # credential at all: the credential tools are broker stubs, and git push asks
 # the sidecar through git-credential-broker.
@@ -61,6 +63,14 @@ export GIT_COMMITTER_EMAIL="$GIT_AUTHOR_EMAIL"
 # result. PASS/FAIL is logged for the transcripts sidecar and anyone watching the
 # pod. A missing token reads as SKIP, so a pod without Jira creds starts clean.
 ( jira-selftest || true ) &
+
+# Capabilities self test: run reach-selftest at start and post its table to
+# #experiments-bench, so every boot proves what this pod can actually reach (one
+# live, read only call per system; credential presence is reported, never a
+# value). Non-fatal and backgrounded like the Jira self-test, so it never delays
+# or blocks boot. reach-selftest reads the mounted nsec itself for the buzz
+# send, the same handoff the base entrypoint performs, and never prints it.
+( reach-selftest --post || true ) &
 
 # The base entrypoint reads nsec, installs the git definition and starts buzz-acp.
 # The base v0.2.5 entrypoint also empties /run/agent-session (memory, 16Mi) at

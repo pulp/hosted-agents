@@ -81,6 +81,7 @@ RUN chmod 0755 /usr/local/bin/alcove-entrypoint /usr/local/bin/gh \
       /usr/local/bin/alcove-gate \
       /usr/local/bin/alcove-run-guard \
       /usr/local/bin/goal-yes /usr/local/bin/secret-guard \
+      /usr/local/bin/reach-selftest \
  && chmod 0644 /opt/agent/managed-settings.json \
  && chmod -R go-w /opt/agent \
  # Claude Code loads enterprise-managed settings from this path; root owned and

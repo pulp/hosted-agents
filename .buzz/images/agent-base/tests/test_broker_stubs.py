@@ -99,7 +99,7 @@ class ForwardingTest(unittest.TestCase):
 
     def test_experiments_rh(self):
         for name in ("sumo-search", "cloudwatch-logs", "clearance-watch",
-                     "rds-pi", "oc-ro"):
+                     "rds-pi", "oc-ro", "reach-selftest"):
             self.check("buzz-agent-experiments-rh", name)
         self.check("buzz-agent-experiments-rh", "jira-mcp", stdio=True)
         for name in ("gh", "glab"):
@@ -114,7 +114,7 @@ class ForwardingTest(unittest.TestCase):
         self.assertLess(src.index("os.execvp"), src.index("/run/secrets"), path)
 
     def test_alcove_dev(self):
-        for name in ("alcove", "oc-ro"):
+        for name in ("alcove", "oc-ro", "reach-selftest"):
             self.check("buzz-agent-alcove-dev", name)
         # glab delegates its broker forward to gh-file-args, the same as gh.
         src, path = wrapper("buzz-agent-alcove-dev", "glab")
