@@ -23,17 +23,20 @@ them.
   by Brian, Dennis, Decko or Brian's Claude (staff 89074cb7). Trust (keys, owner tags, who an agent answers to) and
   deploy (where every credential mounts) keep a review line too.
 - **Auto-merge** (Brian's decision, 2026-12-17, staff a9878ceb): routine types (definitions, docs, staff state, image
-  contents) merge with no review line as soon as the head sha's check runs pass. Pending checks wait silently for the
-  next pass, a failure is commented once, and a head sha no workflow ran on passes. brians-claude is in no auto list,
-  so its pull requests still need a line from a person (staff 541a7c50).
+  contents) merge with no review line. brians-claude is in no auto list, so its pull requests still need a line from
+  a person (staff 541a7c50).
+- **Checks gate every merge** (staff f7e854e9, 2026-12-25, after PR 177 merged while its own test job was still
+  running): whatever the type, the head sha's check runs must pass before the merge. Pending checks wait silently for
+  the next pass, a failure is commented once, and a head sha no workflow ran on passes.
 - **Who approves** (Brian's decision, 2026-12-18, staff 89074cb7): Brian's Claude's review lines approve every type
   a person's do, reversing the 541a7c50 exclusion; its own bmbouter pull requests still need a line from Brian,
   Dennis or Decko, because a line never approves a pull request from its own role.
 - **A review line** is a Buzz post in RH #staff: `review: pulp/hosted-agents#<n> <40 hex head sha> approve`. The bot
   verifies its signature itself, and counts it only from a role the type names, other than the author's and not below
   it on the org chart.
-- **Merging** is a squash pinned to the reviewed head sha. When it does not merge, it says why in one comment per head
-  and decision. Rate limits are waited out per call.
+- **Merging** is a squash pinned to the reviewed head sha, and it happens only after that sha's checks pass (see
+  above). When it does not merge, it says why in one comment per head and decision. Rate limits are waited out per
+  call.
 - **Its clone heals itself:** it reads modes and renames from a blobless clone in `/state`. When git fails there, it logs
   the command and git's stderr (the token masked), wipes the clone, makes it again and retries once; a second failure
   waits for the next pass. The token reaches git as a header through the environment, never in a URL, so it is not

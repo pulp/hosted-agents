@@ -21,6 +21,10 @@ type HealthPoller struct {
 	URL  string // full /api/v1/health URL
 	HTTP *http.Client
 	Logf func(format string, args ...any)
+	// OnPoll, when set, runs at the top of every poll iteration of
+	// WaitVersion, so the promoter can keep the line statuses fresh
+	// during a wait that can outlast main moving.
+	OnPoll func()
 }
 
 func (p *HealthPoller) client() *http.Client {
@@ -65,6 +69,9 @@ func (p *HealthPoller) WaitVersion(ver string, timeout time.Duration, every time
 	deadline := time.Now().Add(timeout)
 	var last Health
 	for {
+		if p.OnPoll != nil {
+			p.OnPoll()
+		}
 		h, err := p.fetch()
 		if err != nil {
 			p.logf("health: %v", err)

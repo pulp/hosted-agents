@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"net/url"
 	"strings"
@@ -33,6 +34,19 @@ type GitHubClient struct {
 	Logf  func(format string, args ...any)
 	// DryRun makes every write (commit statuses) print instead of post.
 	DryRun bool
+	// OnPoll, when set, runs at the top of every poll iteration of the
+	// long waits (WaitChecksGreen, WaitReleaseRun). The promoter uses it
+	// to keep the line statuses fresh while a tick sits in a wait: a new
+	// head on main would otherwise carry no status until the wait ends,
+	// and the queue's required check fails closed on a statusless head.
+	OnPoll func()
+}
+
+// onPoll runs the poll hook if one is set.
+func (g *GitHubClient) onPoll() {
+	if g.OnPoll != nil {
+		g.OnPoll()
+	}
 }
 
 func (g *GitHubClient) client() *http.Client {
@@ -201,12 +215,16 @@ func (g *GitHubClient) CommitIsOnMain(sha string) (bool, error) {
 
 // WaitChecksGreen blocks until every required check on the commit is green
 // (only runs from the GitHub Actions app count, the newest run per name
-// decides) or the timeout runs out. Transient HTTP failures are logged and
-// retried like health polling; only a red completed check, or the deadline,
-// ends the wait.
+// decides) or the timeout runs out. A cancelled run decides nothing: it is
+// an operator action, not a verdict, so a cancelled re-run never hides an
+// older success of the same check and never reads as red either — with
+// only cancelled runs of a check, the wait runs to the deadline like a
+// missing one. Transient HTTP failures are logged and retried like health
+// polling; only a red completed check, or the deadline, ends the wait.
 func (g *GitHubClient) WaitChecksGreen(sha string, timeout, poll time.Duration) error {
 	deadline := time.Now().Add(timeout)
 	for {
+		g.onPoll()
 		var resp struct {
 			CheckRuns []checkRun `json:"check_runs"`
 		}
@@ -221,6 +239,9 @@ func (g *GitHubClient) WaitChecksGreen(sha string, timeout, poll time.Duration) 
 		byName := map[string]checkRun{}
 		for _, r := range resp.CheckRuns {
 			if r.App.ID != gitHubActionsAppID {
+				continue
+			}
+			if r.Status == "completed" && r.Conclusion == "cancelled" {
 				continue
 			}
 			if prev, ok := byName[r.Name]; !ok || r.ID > prev.ID {
@@ -258,19 +279,25 @@ func (g *GitHubClient) WaitChecksGreen(sha string, timeout, poll time.Duration) 
 // workflow's run for one tag.
 const releaseWorkflowFile = "release.yml"
 
-// WaitReleaseRun blocks until the release workflow's run for the tag has
-// completed successfully — the release page appears before the images are
-// built, so promoting on the page alone can deploy tags the registry does
-// not have yet. A completed-but-failed run is a definitive error; a run
-// still queued or in progress, or not started yet, is waited out. Transient
-// HTTP failures are logged and retried.
+// WaitReleaseRun blocks until the release workflow has a successful run
+// for the tag — the release page appears before the images are built, so
+// promoting on the page alone can deploy tags the registry does not have
+// yet. All runs of the workflow for the tag are read, not just the newest:
+// a cancelled duplicate ahead of a still-running or already-successful run
+// (a hand dispatch next to the tag push) must neither stop the release nor
+// end the wait. Any successful run means the images exist; a run still
+// queued or in progress is waited out; only when every run is completed
+// and none succeeded is that definitive, and only a run that never appears
+// at all, or never finishes, is slow. Transient HTTP failures are logged
+// and retried.
 func (g *GitHubClient) WaitReleaseRun(tag string, timeout, poll time.Duration) error {
 	deadline := time.Now().Add(timeout)
 	// The query parameter is `branch`: `head_branch` is silently ignored.
 	path := "/repos/" + g.Repo + "/actions/workflows/" + releaseWorkflowFile +
-		"/runs?per_page=1&branch=" + url.PathEscape(tag)
+		"/runs?per_page=100&branch=" + url.PathEscape(tag)
 	seen := false
 	for {
+		g.onPoll()
 		var resp struct {
 			WorkflowRuns []struct {
 				Status     string `json:"status"`
@@ -279,16 +306,28 @@ func (g *GitHubClient) WaitReleaseRun(tag string, timeout, poll time.Duration) e
 		}
 		if _, err := g.getJSON(path, &resp); err != nil {
 			g.logf("release run: %v", err)
-		} else if len(resp.WorkflowRuns) > 0 {
-			seen = true
-			run := resp.WorkflowRuns[0]
-			switch {
-			case run.Status != "completed":
-				g.logf("release run for %s: %s", tag, run.Status)
-			case run.Conclusion == "success":
-				return nil
-			default:
-				return fmt.Errorf("release run for %s completed with %s", tag, run.Conclusion)
+		} else {
+			var pending, done []string
+			for _, run := range resp.WorkflowRuns {
+				seen = true
+				switch {
+				case run.Status != "completed":
+					pending = append(pending, run.Status)
+				case run.Conclusion == "success":
+					return nil
+				default:
+					done = append(done, run.Conclusion)
+				}
+			}
+			if len(resp.WorkflowRuns) > 0 && len(pending) == 0 {
+				// Every run is completed and none succeeded: the tag will
+				// never release.
+				return fmt.Errorf("release run for %s completed with %s",
+					tag, strings.Join(done, ", "))
+			}
+			if len(pending) > 0 {
+				g.logf("release run for %s: %d running, %d finished unsuccessful",
+					tag, len(pending), len(done))
 			}
 		}
 		if time.Now().After(deadline) {
@@ -302,4 +341,163 @@ func (g *GitHubClient) WaitReleaseRun(tag string, timeout, poll time.Duration) e
 		}
 		time.Sleep(poll)
 	}
+}
+
+// QueueEntry is one pull request waiting in the merge queue. Both queue
+// mutations take the pull request's id — dequeuePullRequest's id is "the
+// ID of the pull request to be dequeued" per the schema — so the entry
+// id itself is never needed and never fetched.
+type QueueEntry struct {
+	State      string // QUEUED, AWAITING_CHECKS, MERGEABLE, LOCKED, UNMERGEABLE
+	EnqueuedAt string // RFC3339, when the pull request entered the queue
+	Position   int    // place in the queue, 1 is the front
+	PRNumber   int
+	PRNodeID   string // the pull request id, for dequeue and enqueue
+	HeadOID    string // the pull request's head commit, for expectedHeadOid
+}
+
+// PRState is what re-entry needs to know about a pull request that was
+// cancelled from the queue: whether it can still enter, and the head it
+// must still have.
+type PRState struct {
+	State   string // OPEN, CLOSED, MERGED
+	HeadOid string
+}
+
+type graphQLResponse struct {
+	Data   json.RawMessage `json:"data"`
+	Errors []struct {
+		Message string `json:"message"`
+	} `json:"errors"`
+}
+
+// graphql runs one GitHub GraphQL query or mutation and decodes its data
+// into out. The merge queue has no REST form: entries, dequeue and
+// enqueue are GraphQL only.
+func (g *GitHubClient) graphql(query string, out any) error {
+	body, err := json.Marshal(map[string]string{"query": query})
+	if err != nil {
+		return err
+	}
+	req, err := http.NewRequest(http.MethodPost, g.api("/graphql"), bytes.NewReader(body))
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Authorization", "Bearer "+g.Token)
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := g.client().Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	data, err := io.ReadAll(resp.Body)
+	if err != nil {
+		return err
+	}
+	if resp.StatusCode != http.StatusOK {
+		return fmt.Errorf("graphql: %s: %s", resp.Status, data)
+	}
+	var gr graphQLResponse
+	if err := json.Unmarshal(data, &gr); err != nil {
+		return err
+	}
+	if len(gr.Errors) > 0 {
+		return fmt.Errorf("graphql: %s", gr.Errors[0].Message)
+	}
+	if out == nil {
+		return nil
+	}
+	return json.Unmarshal(gr.Data, out)
+}
+
+// QueueEntries lists the merge queue entries for the repo's default
+// branch. A repository without a merge queue has none: the field is null
+// there, not an error.
+func (g *GitHubClient) QueueEntries() ([]QueueEntry, error) {
+	owner, name, ok := strings.Cut(g.Repo, "/")
+	if !ok {
+		return nil, fmt.Errorf("repo %q: no owner", g.Repo)
+	}
+	var data struct {
+		Repository struct {
+			MergeQueue *struct {
+				Entries struct {
+					Nodes []struct {
+						State       string `json:"state"`
+						EnqueuedAt  string `json:"enqueuedAt"`
+						Position    int    `json:"position"`
+						PullRequest struct {
+							Number     int    `json:"number"`
+							ID         string `json:"id"`
+							HeadRefOid string `json:"headRefOid"`
+						} `json:"pullRequest"`
+					} `json:"nodes"`
+				} `json:"entries"`
+			} `json:"mergeQueue"`
+		} `json:"repository"`
+	}
+	q := fmt.Sprintf(`query { repository(owner: %q, name: %q) { mergeQueue { entries(first: 100) { nodes { state enqueuedAt position pullRequest { number id headRefOid } } } } } }`, owner, name)
+	if err := g.graphql(q, &data); err != nil {
+		return nil, err
+	}
+	if data.Repository.MergeQueue == nil {
+		return nil, nil
+	}
+	var out []QueueEntry
+	for _, n := range data.Repository.MergeQueue.Entries.Nodes {
+		out = append(out, QueueEntry{
+			State: n.State, EnqueuedAt: n.EnqueuedAt, Position: n.Position,
+			PRNumber: n.PullRequest.Number, PRNodeID: n.PullRequest.ID,
+			HeadOID: n.PullRequest.HeadRefOid,
+		})
+	}
+	return out, nil
+}
+
+// PRStateOf reads a pull request's state and head, for re-entry: a pull
+// request that closed, merged or moved to a new head while the line was
+// stopped must not be put back.
+func (g *GitHubClient) PRStateOf(number int) (PRState, error) {
+	owner, name, ok := strings.Cut(g.Repo, "/")
+	if !ok {
+		return PRState{}, fmt.Errorf("repo %q: no owner", g.Repo)
+	}
+	var data struct {
+		Repository struct {
+			PullRequest struct {
+				State      string `json:"state"`
+				HeadRefOid string `json:"headRefOid"`
+			} `json:"pullRequest"`
+		} `json:"repository"`
+	}
+	q := fmt.Sprintf(`query { repository(owner: %q, name: %q) { pullRequest(number: %d) { state headRefOid } } }`, owner, name, number)
+	if err := g.graphql(q, &data); err != nil {
+		return PRState{}, err
+	}
+	return PRState{State: data.Repository.PullRequest.State,
+		HeadOid: data.Repository.PullRequest.HeadRefOid}, nil
+}
+
+// DequeuePR cancels a pull request's queue entry. The id is the pull
+// request's, not the entry's. Idempotent from the caller's side: an entry
+// that is already gone is simply not listed next tick.
+func (g *GitHubClient) DequeuePR(prNodeID string) error {
+	if g.DryRun {
+		g.logf("dry-run: dequeue pull request %s from the merge queue", prNodeID)
+		return nil
+	}
+	q := fmt.Sprintf(`mutation { dequeuePullRequest(input: {id: %q}) { mergeQueueEntry { id } } }`, prNodeID)
+	return g.graphql(q, nil)
+}
+
+// EnqueuePR puts a pull request back into the merge queue, on its
+// expected head: a pull request whose head moved underneath the promoter
+// fails instead of queueing a commit nobody reviewed.
+func (g *GitHubClient) EnqueuePR(prNodeID, expectedHeadOid string) error {
+	if g.DryRun {
+		g.logf("dry-run: enqueue pull request %s into the merge queue on head %s", prNodeID, expectedHeadOid)
+		return nil
+	}
+	q := fmt.Sprintf(`mutation { enqueuePullRequest(input: {pullRequestId: %q, expectedHeadOid: %q}) { mergeQueueEntry { id } } }`, prNodeID, expectedHeadOid)
+	return g.graphql(q, nil)
 }

@@ -21,6 +21,19 @@ model call:
                   per-reviewer review states, issue comments and review
                   comments (the agent's own comments and reviews left out)
   release runs    the newest run of release.yml
+  release tag     the newest run of release-tag.yml on main; a completed run
+  runs            that did not succeed prints one line (the drill of
+                  2026-12-25 stopped exactly there and nothing reported it)
+  promoter wakes  the statuses of context alcove-promoter/wake on the newest
+                  few releases' tag commits, counted only when created by
+                  hosted-pulp-bot (the promoter's wake: the same drill
+                  showed it is write-only, nothing turns it into a turn).
+                  target_commitish is only the text "main" on every release,
+                  so each tag is resolved to its commit and the statuses are
+                  read there. Every new status id prints one brief line with
+                  the tag, state and description; on the first look only a
+                  failure wake on the newest release younger than a day
+                  prints, so a stop during a roll is not lost
   promotion MRs   every app-interface MR linked from a goal issue's body or
                   comments (merge_requests/<n>, read through the glab stub):
                   state, merge status and notes from anyone other than
@@ -76,6 +89,13 @@ STALL_S = int(os.environ.get("GATE_STALL_S", "3600"))
 FAILED_REWAKE_S = 3600
 PER_PAGE = 100
 MAX_PAGES = 10
+# The promoter's wake (staff 148b100f, 2026-12-25): the drill showed the
+# alcove-promoter/wake commit status is write-only, nothing turns it into a
+# turn for the agent. The gate reads it back.
+WAKE_CONTEXT = "alcove-promoter/wake"
+WAKE_CREATOR = "hosted-pulp-bot"
+WAKE_RELEASES = 5  # the newest few releases, not the whole list
+WAKE_FIRST_LOOK_S = 86400  # a first-look failure wake counts only inside a day
 # The yes on a goal comes from one of the three; Brian's Claude may pass on
 # Brian's yes (staff 3b66fbde), so its key is watched here too.
 APPROVERS = {
@@ -286,6 +306,102 @@ def newest_release_run():
     return runs[0] if runs else None
 
 
+def newest_release_tag_run():
+    """The newest run of release-tag.yml on main: a completed run that did
+    not succeed is what stops a release (the drill of 2026-12-25 stopped at
+    20:43Z exactly there), so it gets its own source, not just the release
+    run's shadow."""
+    runs = gh(f"repos/{REPO}/actions/workflows/release-tag.yml/runs"
+              "?branch=main&per_page=1").get("workflow_runs") or []
+    return runs[0] if runs else None
+
+
+def sort_releases(rs):
+    """Newest first by publish date. The releases API does not order by date
+    (on 2026-12-25 v0.63.11 sorted behind April releases on the default
+    order), so the sort happens here."""
+    return sorted(rs, key=lambda r: (r.get("published_at") or r.get("created_at") or ""),
+                  reverse=True)
+
+
+def wake_statuses(statuses, tag, newest):
+    """Shape the promoter's wake statuses out of a commit's status list:
+    context alcove-promoter/wake, created by hosted-pulp-bot only, so a
+    status by anyone else (or any other context) never counts. `newest`
+    marks the newest release, the only one a first-look failure wake is
+    printed for."""
+    out = []
+    for s in statuses:
+        if s.get("context") != WAKE_CONTEXT:
+            continue
+        if ((s.get("creator") or {}).get("login") or "") != WAKE_CREATOR:
+            continue
+        out.append({"tag": tag, "id": s["id"], "state": s.get("state") or "",
+                    "desc": s.get("description") or "",
+                    "created": s.get("created_at") or "", "newest": newest})
+    return out
+
+
+def promoter_wakes():
+    """Wake statuses for the newest few releases. target_commitish is only
+    the text "main" on every release, so each tag is resolved to its commit
+    (repos/{REPO}/commits/{tag} follows an annotated tag to its commit) and
+    the statuses are read on that commit. A failed read propagates to tick's
+    handler on purpose: skipping the release here would hide the newest
+    release's stop for as long as the read fails, and would drop its ids
+    from the recorded state so old wakes print as new when the read works
+    again (staff review of PR 180)."""
+    releases = sort_releases(gh_paged(f"repos/{REPO}/releases"))[:WAKE_RELEASES]
+    out = []
+    for i, r in enumerate(releases):
+        tag = r.get("tag_name") or ""
+        if not tag:
+            continue
+        sha_ = gh(f"repos/{REPO}/commits/{tag}")["sha"]
+        statuses = gh(f"repos/{REPO}/commits/{sha_}/statuses?per_page={PER_PAGE}")
+        out.extend(wake_statuses(statuses, tag, i == 0))
+    return out
+
+
+def wake_brief_line(w):
+    return f"Promoter wake on {w['tag']}: {w['state']}, {w['desc'][:160]}"
+
+
+def diff_wakes(old, wakes, now, brief):
+    """Fingerprint the promoter's wake statuses by id (a status is immutable,
+    so a new id is the only change there is). Tags that share a commit share
+    statuses, so the dict dedupes by id: one new status id, one line. The
+    keys are strings because the state file is json: a round trip through it
+    turns int keys into strings, and the id check below must survive it. The
+    first look only records, with one exception: a failure wake on the
+    newest release younger than a day is printed at once, so a stop during a
+    roll is not lost."""
+    seen = {}
+    for w in wakes:  # newest release first, so its tag wins the dedupe
+        seen.setdefault(str(w["id"]), w)
+    if old is None:
+        for w in seen.values():
+            if (w["newest"] and w["state"] == "failure"
+                    and 0 < now - _iso(w["created"]) < WAKE_FIRST_LOOK_S):
+                brief.append(wake_brief_line(w))
+    else:
+        for wid, w in seen.items():
+            if wid not in old:
+                brief.append(wake_brief_line(w))
+    return seen
+
+
+def release_tag_changed_brief(old, new):
+    """The brief for a change in the newest release-tag run on main: one line
+    when a run completed without success against a recorded older run. The
+    first look only records."""
+    if (new and old is not None and new["status"] == "completed"
+            and new.get("conclusion") not in (None, "", "success")):
+        return [f"Release tag run on main did not succeed: {new.get('conclusion') or 'unknown'} "
+                f"for {(new.get('head_sha') or '')[:8]} (run {new['id']})."]
+    return []
+
+
 def mr_numbers(goals, comments_by_issue):
     out = set()
     for g in goals:
@@ -464,6 +580,26 @@ def tick(now=None):
         failed(state, "release runs", e, now, brief)
 
     try:
+        r = newest_release_tag_run()
+        fpt = None
+        if r:
+            fpt = {"id": r["id"], "status": r["status"], "conclusion": r.get("conclusion"),
+                   "head_sha": r.get("head_sha")}
+        if fpt != state.get("release_tag"):
+            # the first look only records; the failure prints on the change
+            # that brings it, which is the run completing against a recorded
+            # older run
+            brief.extend(release_tag_changed_brief(state.get("release_tag"), fpt))
+            state["release_tag"] = fpt
+    except Exception as e:
+        failed(state, "release tag runs", e, now, brief)
+
+    try:
+        state["wakes"] = diff_wakes(state.get("wakes"), promoter_wakes(), now, brief)
+    except Exception as e:
+        failed(state, "promoter wakes", e, now, brief)
+
+    try:
         numbers = mr_numbers(goals, comments_by_issue)
         mrs = {n: mr(n) for n in numbers}
         if state.get("mrs") is not None and mrs != state["mrs"]:  # the first look only records
@@ -551,6 +687,86 @@ def self_test():
     check("pod filter task pod", bool(WATCH_PODS.search("alcove-task-42")), False)
     check("iso bad", _iso("nope"), 0)
     check("iso empty", _iso(None), 0)
+
+    # Promoter wakes (v0.1.8): the drill of 2026-12-25 stopped at v0.63.11
+    # with exactly this status on 89f1d046, and nothing turned it into a
+    # turn. The fixtures below are the real shapes the API returned.
+    def st(sid, state_, desc, ctx="alcove-promoter/wake", creator="hosted-pulp-bot",
+           created="2026-12-25T21:13:32Z"):
+        return {"id": sid, "context": ctx, "state": state_, "description": desc,
+                "created_at": created, "creator": {"login": creator}}
+
+    mixed = [st(62562407098, "failure", "stopped at v0.63.11 on 89f1d04", ctx="alcove-line"),
+             st(62562406649, "failure", "a status by someone else", creator="stranger"),
+             st(62562406648, "failure", "PROMOTER stopped: suite_failed")]
+    got = wake_statuses(mixed, "v0.63.11", True)
+    check("wake filters context and creator", [w["id"] for w in got], [62562406648])
+    check("wake keeps tag, state and desc",
+          [got[0]["tag"], got[0]["state"], got[0]["desc"]],
+          ["v0.63.11", "failure", "PROMOTER stopped: suite_failed"])
+    check("wake newest flag", got[0]["newest"], True)
+    check("wake non newest release", wake_statuses(mixed, "v0.63.10", False)[0]["newest"], False)
+
+    now_drill = _iso("2026-12-25T23:00:00Z")
+    brief = []
+    diff_wakes(None, got, now_drill, brief)
+    check("first look prints the fresh stop on the newest release", brief,
+          ["Promoter wake on v0.63.11: failure, PROMOTER stopped: suite_failed"])
+    brief = []
+    diff_wakes(None, wake_statuses(mixed, "v0.63.10", False), now_drill, brief)
+    check("first look silent for a non-newest release", brief, [])
+    brief = []
+    old_stop = wake_statuses([st(62562406648, "failure", "PROMOTER stopped: suite_failed",
+                                 created="2026-12-23T00:00:00Z")], "v0.63.11", True)
+    diff_wakes(None, old_stop, now_drill, brief)
+    check("first look silent for a day-old stop", brief, [])
+    seen = {str(w["id"]): w for w in got}
+    brief = []
+    diff_wakes(seen, got, now_drill, brief)
+    check("second look silent when no new status id", brief, [])
+    brief = []
+    new_id = wake_statuses([st(62562406999, "success", "PROMOTER released")], "v0.63.11", True)
+    diff_wakes(seen, new_id, now_drill, brief)
+    check("a new status id prints one line", brief,
+          ["Promoter wake on v0.63.11: success, PROMOTER released"])
+    # Tags that share a commit share statuses (v0.63.7 to v0.63.9 did on
+    # 2026-12-25): one new status id, one line, named for the newest tag.
+    shared = (wake_statuses(mixed, "v0.63.11", True)
+              + wake_statuses(mixed, "v0.63.9", False))
+    brief = []
+    diff_wakes({}, shared, now_drill, brief)
+    check("shared status id prints once", brief,
+          ["Promoter wake on v0.63.11: failure, PROMOTER stopped: suite_failed"])
+    # The state file is json: a round trip through it turns int keys into
+    # strings, and a wake already seen must stay quiet after one.
+    import json as _json
+    brief = []
+    diff_wakes(_json.loads(_json.dumps(seen)), got, now_drill, brief)
+    check("a wake already seen stays quiet after a json round trip", brief, [])
+
+    # The releases API does not order by date; the sort is the gate's own.
+    rs = [{"tag_name": "v0.39.2", "published_at": "2026-04-27T17:15:15Z"},
+          {"tag_name": "v0.36.1", "published_at": "2026-04-23T16:45:19Z"},
+          {"tag_name": "v0.63.11", "published_at": "2026-12-25T21:03:03Z"}]
+    check("releases sorted newest first", [r["tag_name"] for r in sort_releases(rs)],
+          ["v0.63.11", "v0.39.2", "v0.36.1"])
+
+    # Release tag runs: a completed run that did not succeed prints one
+    # line, but never on the first look.
+    ok_run = {"id": 51844658433, "status": "completed", "conclusion": "success",
+              "head_sha": "89f1d046be081442713c00b92e5d78f5b8c14182"}
+    fail_run = {"id": 51844999999, "status": "completed", "conclusion": "failure",
+                "head_sha": "89f1d046be081442713c00b92e5d78f5b8c14182"}
+    check("release tag failure briefs",
+          release_tag_changed_brief(ok_run, fail_run),
+          ["Release tag run on main did not succeed: failure for 89f1d046 "
+           "(run 51844999999)."])
+    check("release tag first look records only", release_tag_changed_brief(None, fail_run), [])
+    check("release tag success stays quiet",
+          release_tag_changed_brief(fail_run, ok_run), [])
+    check("release tag running stays quiet",
+          release_tag_changed_brief(ok_run, {"id": 1, "status": "in_progress",
+                                             "conclusion": None, "head_sha": "x"}), [])
 
     with tempfile.TemporaryDirectory() as d:
         global STATE

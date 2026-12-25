@@ -58,14 +58,17 @@ spec:
           type: RuntimeDefault
       containers:
       - name: promoter
-        # v0.3.0 (94a0aa8, PR 140 at dbfff4b), registry digest. Pinned by
-        # digest, never a tag. On top of v0.2.0's split config loader,
-        # single-pass rehearsal, explicit -write and non-dumpable process,
-        # this build bakes Red Hat's internal root CA into the system trust
-        # store (its GitLab calls must trust the internal chain) and a
-        # rehearsal passes over a release tag that predates the staging
-        # suite, printing ASSUMED; a real run still fails on it.
-        image: ghcr.io/pulp/alcove-promoter@sha256:f2609d9275e9411492f66e53eebb941c24f39f2a9f1b0b8b4be4a2ce60a13571
+        # v0.3.4 (29860fd, PR 165 at 5520f57), registry digest. Pinned by
+        # digest, never a tag. On top of v0.3.3, this build posts the
+        # merge queue's two line statuses on main's head (alcove-line,
+        # alcove-production, by the promoter's bot login), refreshed on
+        # every poll while a release waits, never reposted unchanged;
+        # the statuses carry the stop tag and its recorded stop time, and
+        # the same step cancels queue entries that no longer fit the
+        # line state. First release to staging under it is the
+        # staging-stop drill (goal 2 real run 2).
+        # Rollback digest: 6cd3116aa0fe832e74aea00754f04199eba3f4d07ee1169c1a490a5eae22e832 (v0.3.3).
+        image: ghcr.io/pulp/alcove-promoter@sha256:b52a8da4e89fa784e26d8746faf16d79a2ff12794613d17e0b9dab0014af19db
         imagePullPolicy: IfNotPresent
         args: ["-write"]
         securityContext:

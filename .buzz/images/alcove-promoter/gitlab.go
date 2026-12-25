@@ -46,11 +46,19 @@ func (g *GitLabClient) logf(format string, args ...any) {
 }
 
 func (g *GitLabClient) do(method, path string, body any, out any) (int, error) {
+	code, _, err := g.call(method, path, body, out)
+	return code, err
+}
+
+// call is do, but also returns GitLab's own message from a non-2xx body,
+// whitespace-collapsed and capped, for the pod log. Never put it in a
+// public status.
+func (g *GitLabClient) call(method, path string, body any, out any) (int, string, error) {
 	var rdr io.Reader
 	if body != nil {
 		b, err := json.Marshal(body)
 		if err != nil {
-			return 0, err
+			return 0, "", err
 		}
 		rdr = bytes.NewReader(b)
 	}
@@ -61,16 +69,33 @@ func (g *GitLabClient) do(method, path string, body any, out any) (int, error) {
 	}
 	resp, err := g.client().Do(req)
 	if err != nil {
-		return 0, err
+		return 0, "", err
 	}
 	defer resp.Body.Close()
 	raw, _ := io.ReadAll(resp.Body)
 	if out != nil && resp.StatusCode >= 200 && resp.StatusCode < 300 {
 		if err := json.Unmarshal(raw, out); err != nil {
-			return resp.StatusCode, fmt.Errorf("%s %s: %w", method, path, err)
+			return resp.StatusCode, "", fmt.Errorf("%s %s: %w", method, path, err)
 		}
 	}
-	return resp.StatusCode, nil
+	return resp.StatusCode, glMessage(raw), nil
+}
+
+// glMessage reads GitLab's message out of an error response body, the
+// thing that says why a commit or branch call was refused. Shortened:
+// a pod log line, not a transcript of the body.
+func glMessage(raw []byte) string {
+	var e struct {
+		Message string `json:"message"`
+	}
+	if err := json.Unmarshal(raw, &e); err != nil || e.Message == "" {
+		return ""
+	}
+	m := strings.Join(strings.Fields(e.Message), " ")
+	if len(m) > 200 {
+		m = m[:200]
+	}
+	return m
 }
 
 func encPath(p string) string { return url.PathEscape(p) }
@@ -85,6 +110,44 @@ type mrInfo struct {
 	Author struct {
 		Username string `json:"username"`
 	} `json:"author"`
+	// detailed_merge_status is GitLab's merge-blocking state (its enum, from
+	// the GraphQL DetailedMergeStatus type, also served on the REST MR):
+	// "mergeable", "ci_must_pass", "status_checks_must_pass", ... It is what
+	// the MR widget's "Checks failed" is made of.
+	DetailedMergeStatus string `json:"detailed_merge_status"`
+	// head_pipeline is the MR's own pipeline; status "failed" is the other
+	// half of "checks failed". It is nil while no pipeline ran.
+	HeadPipeline *struct {
+		Status string `json:"status"`
+	} `json:"head_pipeline"`
+}
+
+// mrChecksFailed reports whether the merge request's own checks failed: its
+// pipeline, or the external status checks GitLab gates the merge on (the
+// AppSRE merge check among them). The two GitLab signals, from the MR
+// endpoint: head_pipeline.status "failed" or "canceled", and
+// detailed_merge_status "status_checks_must_pass" (external status checks)
+// or "ci_must_pass" (pipeline must succeed). A pipeline that has not
+// finished, or checks that cannot be read, are not failures: the merge
+// bot may still land the merge request.
+func mrChecksFailed(mr *mrInfo) bool {
+	if mr.HeadPipeline != nil {
+		switch mr.HeadPipeline.Status {
+		case "failed", "canceled":
+			return true
+		}
+	}
+	switch mr.DetailedMergeStatus {
+	case "status_checks_must_pass":
+		return true
+	case "ci_must_pass":
+		// "Pipeline must succeed" also covers a pipeline that was never
+		// created; only a pipeline that exists and ended badly is a failed
+		// check.
+		return mr.HeadPipeline != nil &&
+			(mr.HeadPipeline.Status == "failed" || mr.HeadPipeline.Status == "canceled")
+	}
+	return false
 }
 
 // forkProjectID resolves the fork's numeric project id once.
@@ -247,57 +310,71 @@ func (g *GitLabClient) upstreamBranchSHA() (string, error) {
 	return branch.Commit.ID, nil
 }
 
-// ensureBranch creates the branch on the fork from the given ref; an
-// existing branch is fine.
-func (g *GitLabClient) ensureBranch(branch, ref string) error {
+// commitBranch creates the branch on the fork and puts the commit on it in
+// one call. The fork lags behind upstream — its own master may be months
+// old — so the branch can never be cut from the fork's head or from a ref
+// the fork holds: start_project and start_sha name the upstream commit the
+// branch starts from, and GitLab resolves that commit through the upstream
+// project, which the fork can always see. force rewrites a leftover branch
+// of an earlier try onto the named start; the caller allows it only on the
+// promoter's own branch and only when no merge request is open from it.
+func (g *GitLabClient) commitBranch(branch, path, content, message, startSHA string, force bool) error {
 	if g.DryRun {
-		g.logf("DRY: would create branch %s from %s", branch, ref)
+		g.logf("DRY: would branch %s from %s and commit %s (%d bytes)", branch, startSHA, path, len(content))
 		return nil
 	}
 	id, err := g.forkProjectID()
 	if err != nil {
 		return err
 	}
-	code, err := g.do(http.MethodPost,
-		fmt.Sprintf("/projects/%d/repository/branches?branch=%s&ref=%s",
-			id, url.QueryEscape(branch), url.QueryEscape(ref)),
-		nil, nil)
-	if err != nil {
-		return err
-	}
-	if code != http.StatusCreated && code != http.StatusBadRequest {
-		return fmt.Errorf("create branch %s: HTTP %d", branch, code)
-	}
-	return nil
-}
-
-// commitFile updates the file on the fork branch with a single commit.
-func (g *GitLabClient) commitFile(branch, path, content, message string) error {
-	if g.DryRun {
-		g.logf("DRY: would commit %s on %s (%d bytes)", path, branch, len(content))
-		return nil
-	}
-	id, err := g.forkProjectID()
+	upID, err := g.upstreamProjectID()
 	if err != nil {
 		return err
 	}
 	payload := map[string]any{
 		"branch":         branch,
 		"commit_message": message,
+		"start_project":  upID,
+		"start_sha":      startSHA,
 		"actions": []map[string]string{{
 			"action":    "update",
 			"file_path": path,
 			"content":   content,
 		}},
 	}
-	code, err := g.do(http.MethodPost, fmt.Sprintf("/projects/%d/repository/commits", id), payload, nil)
+	if force {
+		payload["force"] = true
+	}
+	code, msg, err := g.call(http.MethodPost,
+		fmt.Sprintf("/projects/%d/repository/commits", id), payload, nil)
 	if err != nil {
 		return err
 	}
 	if code < 200 || code >= 300 {
+		if msg != "" {
+			return fmt.Errorf("commit %s on %s: HTTP %d: %s", path, branch, code, msg)
+		}
 		return fmt.Errorf("commit %s on %s: HTTP %d", path, branch, code)
 	}
 	return nil
+}
+
+// openMRForBranch reports whether any merge request is open from the fork
+// branch. Forcing the branch would move the source of such a merge request
+// under it, so force is allowed only when none is. GitLab filters by
+// source_branch itself: an unfiltered list would page, and a first page of
+// a hundred can miss the one merge request that matters.
+func (g *GitLabClient) openMRForBranch(branch string) (bool, error) {
+	var mrs []mrInfo
+	code, err := g.do(http.MethodGet,
+		"/projects/"+encPath(g.Upstream)+"/merge_requests?state=opened&source_branch="+url.QueryEscape(branch), nil, &mrs)
+	if err != nil {
+		return false, err
+	}
+	if code != http.StatusOK {
+		return false, fmt.Errorf("list open MRs for %s: HTTP %d", branch, code)
+	}
+	return len(mrs) > 0, nil
 }
 
 // createMR opens a merge request from the fork branch into the upstream
@@ -397,12 +474,20 @@ func (g *GitLabClient) getMR(iid int) (*mrInfo, error) {
 
 // BumpDeployFile rewrites the one target block the namespace names: the
 // three image values and the template ref, so the image tag and the
-// template always travel together. Everything else is left untouched,
-// including other resourceTemplates in the same file that reference the
-// same namespace: only the target block whose own $ref line names the
-// namespace is edited, so a second template can never be caught by a
-// namespace-line match alone.
-func BumpDeployFile(content, namespace, tag string) (string, error) {
+// template always travel together. The ref is the release's commit, not
+// its tag: the app-interface schema for a saas target allows only a
+// 40-hex commit or the words master, main, internal and stable (qontract
+// schemas, saas-file-target-1.yml), so a "vX.Y.Z" ref is refused by the
+// merge check no matter how right the images are. A sha that is not forty
+// hex characters is refused here, before anything is written. Everything
+// else is left untouched, including other resourceTemplates in the same
+// file that reference the same namespace: only the target block whose own
+// $ref line names the namespace is edited, so a second template can never
+// be caught by a namespace-line match alone.
+func BumpDeployFile(content, namespace, tag, sha string) (string, error) {
+	if !isCommitSha(sha) {
+		return "", fmt.Errorf("refuse to write ref %q for %s: the release's commit must be forty hex characters", sha, namespace)
+	}
 	ver := strings.TrimPrefix(tag, "v")
 	lines := strings.Split(content, "\n")
 
@@ -432,11 +517,11 @@ func BumpDeployFile(content, namespace, tag string) (string, error) {
 		trimmed := strings.TrimSpace(ln)
 		prefix := ln[:len(ln)-len(strings.TrimLeft(ln, " \t"))]
 		switch {
-		// Whatever the ref is now — main, or the previous release's tag
-		// after the last promotion — it becomes this release's tag, so a
+		// Whatever the ref is now — main, or the previous release's commit
+		// after the last promotion — it becomes this release's commit, so a
 		// second promotion in a row finds and replaces it.
 		case strings.HasPrefix(trimmed, "ref: "):
-			lines[i] = prefix + "ref: " + tag
+			lines[i] = prefix + "ref: " + sha
 			changed++
 		case strings.HasPrefix(trimmed, "BRIDGE_IMAGE_TAG:"):
 			lines[i] = prefix + "BRIDGE_IMAGE_TAG: " + fmt.Sprintf("%q", ver)
@@ -489,8 +574,9 @@ func CurrentTargetImageTag(content, namespace string) (string, bool) {
 	return "", false
 }
 
-// CurrentTargetRef reads the ref the named target block pins now: "main"
-// or a vX.Y.Z tag. ok is false when the target is not in the file.
+// CurrentTargetRef reads the ref the named target block pins now: "main",
+// a vX.Y.Z tag (from before the commit-ref change) or a 40-hex commit. ok
+// is false when the target is not in the file.
 func CurrentTargetRef(content, namespace string) (string, bool) {
 	lines := strings.Split(content, "\n")
 	start := -1

@@ -16,9 +16,14 @@ production hold does not block the line):
 2. Open (or find, by exact title) the staging merge request on the
    app-interface fork path, /lgtm it, and let the self-service merge bot
    land it. The branch is cut from the current upstream commit, never from
-   the lagging fork. A merge request found by title is trusted only after
-   its author, branch and changed file are verified, and a missing /lgtm
-   (a restart between create and note) is re-posted.
+   the lagging fork. The deploy file's `ref` is written as the release's
+   40-hex commit, never its tag: the app-interface schema for a saas
+   target allows only a commit or master, main, internal and stable, so a
+   tag in `ref` fails the AppSRE merge check; anything that is not forty
+   hex characters is refused before a write, and the fake GitLab refuses
+   the same content in tests. A merge request found by title is trusted
+   only after its author, branch and changed file are verified, and a
+   missing /lgtm (a restart between create and note) is re-posted.
 3. Wait for staging's `/api/v1/health` to report the new version, then run
    the staging suite from the repo at the tag, once per release; the suite
    gets the install base URL, never the health endpoint, and nothing else
@@ -28,7 +33,13 @@ production hold does not block the line):
 Failures and production holds post a machine-formatted commit status on the
 release commit (`PROMOTER stopped: <code>`, `PROMOTER production hold:
 <code>` with a short fixed reason code; detail goes to the pod log) that
-wakes alcove-dev. The wake is persisted as owed before the first post
+wakes alcove-dev. A promotion merge request whose own checks failed — its
+pipeline, or the external status checks GitLab gates the merge on (the
+AppSRE merge check) — is woken the same way at once with `PROMOTER:
+staging_mr_checks_failed` or `PROMOTER: production_mr_checks_failed`, once
+per release, instead of waiting the merge timeout out as "slow"; the
+release keeps its place, because a check can also fail for reasons outside
+this change. The wake is persisted as owed before the first post
 attempt and retried on every tick until it lands. Statuses are one-way: the
 promoter never reads them as input. A production hold never lifts by
 itself: staging was green for the release that broke production too. It

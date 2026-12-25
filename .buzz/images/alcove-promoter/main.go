@@ -110,6 +110,12 @@ func main() {
 		StatePath: cfg.StateFile,
 		Logf:      log.Printf,
 	}
+	// The long waits can outlast main moving; the line statuses stay
+	// fresh through every poll loop so the queue's required check never
+	// fails on a statusless head.
+	p.GH.OnPoll = p.refreshLine
+	p.Staging.OnPoll = p.refreshLine
+	p.Production.OnPoll = p.refreshLine
 
 	if *rehearse {
 		// A Deployment restarts a process that exits, so the rehearsal

@@ -5,6 +5,8 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"regexp"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -25,6 +27,13 @@ import (
 
 // --- fake GitHub ---
 
+// ghRun is one run of the release workflow in the fake: status and
+// conclusion, all a poll needs.
+type ghRun struct {
+	Status     string
+	Conclusion string
+}
+
 type fakeGH struct {
 	mu  sync.Mutex
 	srv *httptest.Server
@@ -40,12 +49,20 @@ type fakeGH struct {
 	// The release workflow's run for the tag: status and conclusion.
 	ReleaseRunStatus     string
 	ReleaseRunConclusion string
+	// ReleaseRuns, when set, replaces the single-run answer for a tag with
+	// an explicit run list, newest first: the cancelled-duplicate case.
+	ReleaseRuns map[string][]ghRun
+	// OnRunsRequest runs before the release-runs answer is built (under the
+	// lock), so a test can move a run forward between polls.
+	OnRunsRequest func(f *fakeGH)
 	// Per-tag overrides: a slow tag's run never finishes; a failed tag's
 	// run completed with a failure.
 	SlowRunTags   []string
 	FailedRunTags []string
 	// All releases, newest first; defaults to exactly one.
 	Releases []Release
+	// The sha /commits/main answers with; defaults to Sha.
+	MainSha string
 	// Statuses posted, one "context state description" per post.
 	Statuses []string
 	// SHAs statuses were posted to, in order.
@@ -54,16 +71,30 @@ type fakeGH struct {
 	FailStatuses int
 	// FailChecks: the next N check-runs reads fail with 500 (then succeed).
 	FailChecks int
+	// FailTagCommit: the next N tag resolution calls fail with 500.
+	FailTagCommit int
+	// The merge queue: entries waiting, and the dequeue/enqueue calls made.
+	Queue    []QueueEntry
+	Dequeues []string
+	Enqueues []string
+	// EnqueueHeads holds the expectedHeadOid each enqueue was called with,
+	// parallel to Enqueues.
+	EnqueueHeads []string
+	FailQueue    int
+	// PullRequests answers pullRequest(number) queries for re-entry.
+	// Without an entry the pull request is OPEN on head-<number>.
+	PullRequests map[int]PRState
 }
 
 func newFakeGH(t *testing.T, tag, sha string) *fakeGH {
 	f := &fakeGH{
 		Tag: tag, Sha: sha,
+		MainSha:              sha,
 		TagObjectType:        "commit",
 		CompareStatus:        "identical",
 		ReleaseRunStatus:     "completed",
 		ReleaseRunConclusion: "success",
-		Releases:             []Release{{Tag: tag, Sha: sha}},
+		Releases:             []Release{{Tag: tag, Sha: "main"}},
 	}
 	var checks []checkRun
 	for i, name := range RequiredChecks {
@@ -91,6 +122,11 @@ func newFakeGH(t *testing.T, tag, sha string) *fakeGH {
 		case strings.HasSuffix(r.URL.Path, "/releases"):
 			json.NewEncoder(w).Encode(f.Releases)
 		case strings.Contains(r.URL.Path, "/git/ref/tags/"):
+			if f.FailTagCommit > 0 {
+				f.FailTagCommit--
+				w.WriteHeader(500)
+				return
+			}
 			json.NewEncoder(w).Encode(map[string]any{
 				"object": map[string]any{"sha": f.Sha, "type": f.TagObjectType},
 			})
@@ -100,6 +136,8 @@ func newFakeGH(t *testing.T, tag, sha string) *fakeGH {
 			})
 		case strings.Contains(r.URL.Path, "/compare/"):
 			json.NewEncoder(w).Encode(map[string]any{"status": f.CompareStatus})
+		case strings.HasSuffix(r.URL.Path, "/commits/"+mainBranchRef):
+			json.NewEncoder(w).Encode(map[string]any{"sha": f.MainSha})
 		case strings.Contains(r.URL.Path, "/check-runs"):
 			if f.FailChecks > 0 {
 				f.FailChecks--
@@ -119,18 +157,27 @@ func newFakeGH(t *testing.T, tag, sha string) *fakeGH {
 				fmt.Fprint(w, "branch query parameter required")
 				return
 			}
-			status, conclusion := f.ReleaseRunStatus, f.ReleaseRunConclusion
 			branch := r.URL.Query().Get("branch")
-			if namesContain(f.SlowRunTags, branch) {
-				status, conclusion = "in_progress", ""
-			} else if namesContain(f.FailedRunTags, branch) {
-				status, conclusion = "completed", "failure"
+			if f.OnRunsRequest != nil {
+				f.OnRunsRequest(f)
 			}
-			json.NewEncoder(w).Encode(map[string]any{
-				"workflow_runs": []map[string]any{{
-					"status": status, "conclusion": conclusion,
-				}},
-			})
+			var runs []map[string]any
+			if explicit, ok := f.ReleaseRuns[branch]; ok {
+				for _, r := range explicit {
+					runs = append(runs, map[string]any{
+						"status": r.Status, "conclusion": r.Conclusion,
+					})
+				}
+			} else {
+				status, conclusion := f.ReleaseRunStatus, f.ReleaseRunConclusion
+				if namesContain(f.SlowRunTags, branch) {
+					status, conclusion = "in_progress", ""
+				} else if namesContain(f.FailedRunTags, branch) {
+					status, conclusion = "completed", "failure"
+				}
+				runs = []map[string]any{{"status": status, "conclusion": conclusion}}
+			}
+			json.NewEncoder(w).Encode(map[string]any{"workflow_runs": runs})
 		case strings.Contains(r.URL.Path, "/statuses/") && r.Method == http.MethodPost:
 			if f.FailStatuses > 0 {
 				f.FailStatuses--
@@ -156,6 +203,94 @@ func newFakeGH(t *testing.T, tag, sha string) *fakeGH {
 				}
 				w.WriteHeader(201)
 			}
+		case strings.HasSuffix(r.URL.Path, "/graphql"):
+			if f.FailQueue > 0 {
+				f.FailQueue--
+				w.WriteHeader(500)
+				return
+			}
+			var body struct{ Query string }
+			json.NewDecoder(r.Body).Decode(&body)
+			switch {
+			case strings.Contains(body.Query, "mergeQueue {"):
+				nodes := []map[string]any{}
+				for _, e := range f.Queue {
+					nodes = append(nodes, map[string]any{
+						"state": e.State, "enqueuedAt": e.EnqueuedAt,
+						"position": e.Position,
+						"pullRequest": map[string]any{
+							"number": e.PRNumber, "id": e.PRNodeID,
+							"headRefOid": e.HeadOID,
+						},
+					})
+				}
+				json.NewEncoder(w).Encode(map[string]any{
+					"data": map[string]any{
+						"repository": map[string]any{
+							"mergeQueue": map[string]any{
+								"entries": map[string]any{"nodes": nodes},
+							},
+						},
+					},
+				})
+			case strings.Contains(body.Query, "pullRequest(number:"):
+				re := regexp.MustCompile(`pullRequest\(number: ([0-9]+)\)`)
+				m := re.FindStringSubmatch(body.Query)
+				if m == nil {
+					w.WriteHeader(400)
+					return
+				}
+				number, _ := strconv.Atoi(m[1])
+				st := PRState{State: "OPEN", HeadOid: fmt.Sprintf("head-%d", number)}
+				if f.PullRequests != nil {
+					if o, ok := f.PullRequests[number]; ok {
+						st = o
+					}
+				}
+				json.NewEncoder(w).Encode(map[string]any{
+					"data": map[string]any{
+						"repository": map[string]any{
+							"pullRequest": map[string]any{
+								"state": st.State, "headRefOid": st.HeadOid,
+							},
+						},
+					},
+				})
+			case strings.Contains(body.Query, "dequeuePullRequest"):
+				// The mutation takes the pull request's id; an entry id
+				// must be refused so a wrong call fails in tests, not in
+				// production.
+				id := graphqlInputID(body.Query, "id")
+				if f.queueEntryByPR(id) == nil {
+					w.WriteHeader(400)
+					fmt.Fprintf(w, "dequeue: %s is not a queued pull request id", id)
+					return
+				}
+				f.Dequeues = append(f.Dequeues, id)
+				f.removeQueueEntryByPR(id)
+				json.NewEncoder(w).Encode(map[string]any{
+					"data": map[string]any{
+						"dequeuePullRequest": map[string]any{
+							"mergeQueueEntry": map[string]any{"id": "gone"},
+						},
+					},
+				})
+			case strings.Contains(body.Query, "enqueuePullRequest"):
+				id := graphqlInputID(body.Query, "pullRequestId")
+				head := graphqlInputID(body.Query, "expectedHeadOid")
+				f.Enqueues = append(f.Enqueues, id)
+				f.EnqueueHeads = append(f.EnqueueHeads, head)
+				json.NewEncoder(w).Encode(map[string]any{
+					"data": map[string]any{
+						"enqueuePullRequest": map[string]any{
+							"mergeQueueEntry": map[string]any{"id": "queued"},
+						},
+					},
+				})
+			default:
+				w.WriteHeader(400)
+				fmt.Fprintf(w, "unexpected graphql query: %s", body.Query)
+			}
 		default:
 			w.WriteHeader(404)
 		}
@@ -163,6 +298,36 @@ func newFakeGH(t *testing.T, tag, sha string) *fakeGH {
 	f.srv = httptest.NewServer(mux)
 	t.Cleanup(f.srv.Close)
 	return f
+}
+
+// graphqlInputID pulls the quoted argument out of a mutation's input
+// block: mutation { X(input: {id: "..."}) ... }.
+func graphqlInputID(query, field string) string {
+	re := regexp.MustCompile(field + `: "([^"]*)"`)
+	m := re.FindStringSubmatch(query)
+	if m == nil {
+		return ""
+	}
+	return m[1]
+}
+
+func (f *fakeGH) queueEntryByPR(prNodeID string) *QueueEntry {
+	for i := range f.Queue {
+		if f.Queue[i].PRNodeID == prNodeID {
+			return &f.Queue[i]
+		}
+	}
+	return nil
+}
+
+func (f *fakeGH) removeQueueEntryByPR(prNodeID string) {
+	var kept []QueueEntry
+	for _, e := range f.Queue {
+		if e.PRNodeID != prNodeID {
+			kept = append(kept, e)
+		}
+	}
+	f.Queue = kept
 }
 
 func (f *fakeGH) set(tag, sha string) {
@@ -208,11 +373,41 @@ func (f *fakeGH) statuses() []string {
 	return append([]string(nil), f.Statuses...)
 }
 
+// wakeSHAs returns the shas the promoter posted alcove-promoter/wake
+// statuses to, in order; the line statuses post under their own contexts
+// and never count.
+func (f *fakeGH) wakeSHAs() []string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	var out []string
+	for i, st := range f.Statuses {
+		if strings.HasPrefix(st, "alcove-promoter/wake ") && i < len(f.PostSHAs) {
+			out = append(out, f.PostSHAs[i])
+		}
+	}
+	return out
+}
+
 func (f *fakeGH) client() *GitHubClient {
 	return &GitHubClient{API: f.srv.URL, Repo: "o/r", Token: "t", HTTP: f.srv.Client()}
 }
 
 // --- fake GitLab ---
+
+// fakeCommitSha is the fake's stand-in for a release commit: forty hex
+// characters, because the app-interface schema only allows a 40-hex ref (or
+// master/main/internal/stable) and the promoter refuses anything else.
+const fakeCommitSha = "0123456789abcdef0123456789abcdef01234567"
+
+// fakeCommitSha2 is a second, distinct commit for the multi-release cases.
+const fakeCommitSha2 = "123456789abcdef0123456789abcdef012345670"
+
+// saasTargetRefPattern is the app-interface schema's pattern for a saas
+// target's ref, copied from qontract-schemas
+// schemas/app-sre/saas-file-target-1.yml. The fake refuses a commit whose
+// content pins anything else, the way the AppSRE merge check refuses the
+// merge request: a tag in ref must fail here, not on the pod.
+const saasTargetRefPattern = `^([0-9a-f]{40}|master|main|internal|stable)$`
 
 type glMR struct {
 	IID          int
@@ -224,6 +419,29 @@ type glMR struct {
 	Files []string
 	// Notes on the MR, in order.
 	Notes []string
+	// PipelineStatus is the MR's head pipeline: "success" by default,
+	// "failed" or "canceled" when a test wants failed checks.
+	PipelineStatus string
+	// DetailedStatus is detailed_merge_status: "mergeable" by default,
+	// "status_checks_must_pass" when a test wants a failed external check.
+	DetailedStatus string
+}
+
+// mrJSON renders a merge request the way the real API does, head pipeline
+// and detailed merge status included.
+func (m *glMR) mrJSON() string {
+	pipe := "null"
+	if m.PipelineStatus != "" {
+		pipe = fmt.Sprintf(`{"status":%q}`, m.PipelineStatus)
+	}
+	detailed := m.DetailedStatus
+	if detailed == "" && m.PipelineStatus == "" {
+		detailed = "unchecked"
+	} else if detailed == "" {
+		detailed = "mergeable"
+	}
+	return fmt.Sprintf(`{"iid":%d,"state":%q,"title":%q,"source_branch":%q,"author":{"username":%q},"detailed_merge_status":%q,"head_pipeline":%s}`,
+		m.IID, m.State, m.Title, m.SourceBranch, m.Author, detailed, pipe)
 }
 
 type fakeGL struct {
@@ -236,6 +454,14 @@ type fakeGL struct {
 	Branches map[string]string
 	// MergeTitles instantly merges MRs with these titles when created.
 	MergeTitles []string
+	// CheckFailTitles makes the MR's own checks fail the moment it is
+	// created: head pipeline failed and the external status check blocking,
+	// like a promotion the AppSRE merge check refuses.
+	CheckFailTitles []string
+	// MergeOnPollTitles merges a still-open MR with one of these titles the
+	// next time it is polled: the rerun landed mid-wait, so its failed
+	// checks clear too.
+	MergeOnPollTitles []string
 	// RawFile is what the upstream serves for the deploy file.
 	RawFile string
 	// RawFiles, when set, is served per ref instead: what a branch name
@@ -244,6 +470,13 @@ type fakeGL struct {
 	// HeadSha is what the upstream branch points at; it moves when a
 	// merge lands, mid-test.
 	HeadSha string // "upsha" until a test moves it
+	// ForkSha is what the fork's own master points at: months behind
+	// upstream, like a real fork.
+	ForkSha string // "forksha-old"
+	// Forces records the force flag of each commit call, in order.
+	Forces []bool
+	// FailCommits: the next N fork commit calls fail with 500.
+	FailCommits int
 	// OnClose runs while the state_event handler holds the lock, right
 	// after a merge request close: the moment a merge can land on the
 	// upstream.
@@ -259,6 +492,7 @@ func newFakeGL(t *testing.T) *fakeGL {
 		Branches:     map[string]string{},
 		RawFile:      deployFileSample,
 		HeadSha:      "upsha",
+		ForkSha:      "forksha-old",
 	}
 	mux := http.NewServeMux()
 	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
@@ -277,23 +511,38 @@ func newFakeGL(t *testing.T) *fakeGL {
 			fmt.Fprint(w, `{"id": 11}`)
 		case path == "/user" && r.Method == "GET":
 			fmt.Fprint(w, `{"username": "bot"}`)
-		// upstream MR list (search)
+		// upstream MR list: by search text, or all open ones for the
+		// branch check (state=opened, no search)
 		case path == "/projects/up/app/merge_requests" && r.Method == "GET":
-			if r.URL.Query().Get("search") == "" {
-				w.WriteHeader(400)
-				fmt.Fprint(w, "search query parameter required")
-				return
-			}
+			q := r.URL.Query()
 			var found []*glMR
-			for _, mr := range f.MRs {
-				if strings.Contains(mr.Title, r.URL.Query().Get("search")) {
+			if q.Get("search") != "" {
+				for _, mr := range f.MRs {
+					if strings.Contains(mr.Title, q.Get("search")) {
+						found = append(found, mr)
+					}
+				}
+			} else {
+				if q.Get("state") != "opened" {
+					w.WriteHeader(400)
+					fmt.Fprint(w, `{"message": "state or search query parameter required"}`)
+					return
+				}
+				// like GitLab: source_branch filters server-side, so a
+				// branch check never depends on paging through hundreds
+				for _, mr := range f.MRs {
+					if mr.State != "opened" {
+						continue
+					}
+					if sb := q.Get("source_branch"); sb != "" && mr.SourceBranch != sb {
+						continue
+					}
 					found = append(found, mr)
 				}
 			}
 			out := "[]"
 			if len(found) > 0 {
-				out = fmt.Sprintf(`[{"iid":%d,"state":%q,"title":%q,"source_branch":%q,"author":{"username":%q}}]`,
-					found[0].IID, found[0].State, found[0].Title, found[0].SourceBranch, found[0].Author)
+				out = "[" + found[0].mrJSON() + "]"
 			}
 			fmt.Fprint(w, out)
 		// MR create, on the fork's project
@@ -337,9 +586,14 @@ func newFakeGL(t *testing.T) *fakeGL {
 					mr.State = "merged"
 				}
 			}
+			for _, t := range f.CheckFailTitles {
+				if t == mr.Title {
+					mr.PipelineStatus = "failed"
+					mr.DetailedStatus = "status_checks_must_pass"
+				}
+			}
 			f.MRs = append(f.MRs, mr)
-			fmt.Fprintf(w, `{"iid":%d,"state":%q,"title":%q,"source_branch":%q,"author":{"username":%q}}`,
-				mr.IID, mr.State, mr.Title, mr.SourceBranch, mr.Author)
+			fmt.Fprint(w, mr.mrJSON())
 		// MR close, on the upstream project
 		case strings.Contains(path, "/merge_requests/") && r.Method == http.MethodPut:
 			var iid int
@@ -422,8 +676,14 @@ func newFakeGL(t *testing.T) *fakeGL {
 				w.WriteHeader(404)
 				return
 			}
-			fmt.Fprintf(w, `{"iid":%d,"state":%q,"title":%q,"source_branch":%q,"author":{"username":%q}}`,
-				mr.IID, mr.State, mr.Title, mr.SourceBranch, mr.Author)
+			for _, t := range f.MergeOnPollTitles {
+				if t == mr.Title && mr.State == "opened" {
+					mr.State = "merged"
+					mr.PipelineStatus = ""
+					mr.DetailedStatus = ""
+				}
+			}
+			fmt.Fprint(w, mr.mrJSON())
 		// raw deploy file from upstream
 		case strings.HasSuffix(path, "/raw"):
 			if c, ok := f.RawFiles[r.URL.Query().Get("ref")]; ok {
@@ -434,32 +694,41 @@ func newFakeGL(t *testing.T) *fakeGL {
 		// upstream branch head
 		case path == "/projects/up/app/repository/branches/master" && r.Method == "GET":
 			fmt.Fprintf(w, `{"commit": {"id": %q}}`, f.HeadSha)
-		// branch creation on the fork
+		// branch creation on the fork: GitLab cuts a branch only from a
+		// ref the FORK has. The fork lags behind upstream — its master
+		// sits at ForkSha — so cutting from the upstream head is refused.
 		case path == "/projects/7/repository/branches" && r.Method == "POST":
 			branch, ref := r.URL.Query().Get("branch"), r.URL.Query().Get("ref")
 			if branch == "" || ref == "" {
 				w.WriteHeader(400)
-				fmt.Fprint(w, "branch and ref query parameters required")
+				fmt.Fprint(w, `{"message": "branch and ref query parameters required"}`)
 				return
 			}
-			if ref != f.HeadSha {
+			if ref != f.ForkSha {
 				w.WriteHeader(400)
-				fmt.Fprint(w, "branches are cut from the upstream head, not the fork's")
+				fmt.Fprintf(w, `{"message": "Invalid reference name %s"}`, ref)
 				return
 			}
 			if _, ok := f.Branches[branch]; ok {
-				w.WriteHeader(400) // already exists: fine for the client
-				fmt.Fprint(w, "already exists")
+				w.WriteHeader(400)
+				fmt.Fprintf(w, `{"message": "Branch already exists"}`)
 				return
 			}
 			f.Branches[branch] = ref
 			w.WriteHeader(201)
 			fmt.Fprint(w, `{}`)
-		// commit on fork
+		// commit on the fork, with branch creation in the same call: like
+		// GitLab, a commit on a branch that does not exist is refused
+		// unless the call names a start the project can resolve — the
+		// upstream project and one of its commits. The fork's own head
+		// cannot serve as the upstream head's stand-in.
 		case path == "/projects/7/repository/commits" && r.Method == "POST":
 			var payload struct {
-				Branch  string
-				Actions []struct {
+				Branch       string
+				StartProject int    `json:"start_project"`
+				StartSha     string `json:"start_sha"`
+				Force        bool
+				Actions      []struct {
 					Action   string
 					FilePath string `json:"file_path"`
 					Content  string
@@ -468,8 +737,55 @@ func newFakeGL(t *testing.T) *fakeGL {
 			json.NewDecoder(r.Body).Decode(&payload)
 			if payload.Branch == "" || len(payload.Actions) != 1 {
 				w.WriteHeader(400)
-				fmt.Fprint(w, "one action on one branch required")
+				fmt.Fprint(w, `{"message": "one action on one branch required"}`)
 				return
+			}
+			// The AppSRE merge check refuses a saas target whose ref breaks
+			// the schema pattern; the fake refuses the same content at the
+			// commit, so a "vX.Y.Z" in ref fails in tests, not on the pod.
+			for _, ln := range strings.Split(payload.Actions[0].Content, "\n") {
+				trimmed := strings.TrimSpace(ln)
+				if ref, ok := strings.CutPrefix(trimmed, "ref: "); ok {
+					if !refMatchesSaasTargetSchema(ref) {
+						w.WriteHeader(400)
+						fmt.Fprintf(w, `{"message": "ref %q does not match the saas target schema pattern"}`, ref)
+						return
+					}
+				}
+			}
+			if f.FailCommits > 0 {
+				f.FailCommits--
+				w.WriteHeader(500)
+				fmt.Fprint(w, `{"message": "internal error"}`)
+				return
+			}
+			f.Forces = append(f.Forces, payload.Force)
+			_, exists := f.Branches[payload.Branch]
+			if exists && payload.StartSha != "" && !payload.Force {
+				// like real GitLab, read from a live call: a start on a
+				// branch that already exists is refused unless forced;
+				// the commit does not silently land on top.
+				w.WriteHeader(400)
+				fmt.Fprintf(w, `{"message": "A branch called '%s' already exists. Switch to that branch in order to make changes"}`, payload.Branch)
+				return
+			}
+			if !exists {
+				if payload.StartProject != 11 || payload.StartSha == "" {
+					w.WriteHeader(400)
+					fmt.Fprintf(w, `{"message": "You are attempting to commit to a branch that does not exist"}`)
+					return
+				}
+				// start_project names the upstream: only its own commits
+				// are resolvable there.
+				if payload.StartSha != f.HeadSha {
+					w.WriteHeader(400)
+					fmt.Fprintf(w, `{"message": "Invalid ref start_sha %s for project %d"}`, payload.StartSha, payload.StartProject)
+					return
+				}
+				f.Branches[payload.Branch] = payload.StartSha
+			} else if payload.Force && payload.StartSha == f.HeadSha {
+				// force rewrites the leftover branch onto the named start
+				f.Branches[payload.Branch] = payload.StartSha
 			}
 			f.FileContents[payload.Branch] = payload.Actions[0].Content
 			fmt.Fprint(w, `{}`)
@@ -480,6 +796,25 @@ func newFakeGL(t *testing.T) *fakeGL {
 	f.srv = httptest.NewServer(mux)
 	t.Cleanup(f.srv.Close)
 	return f
+}
+
+// refMatchesSaasTargetSchema mirrors the AppSRE check's pattern
+// (saasTargetRefPattern) by hand: the Go test build has no regex here, and
+// forty hex characters or one of the four words is all it says.
+func refMatchesSaasTargetSchema(ref string) bool {
+	switch ref {
+	case "master", "main", "internal", "stable":
+		return true
+	}
+	if len(ref) != 40 {
+		return false
+	}
+	for _, c := range ref {
+		if !strings.ContainsRune("0123456789abcdef", c) {
+			return false
+		}
+	}
+	return true
 }
 
 // mrPath strips the /projects prefix from a merge-request path.
@@ -546,6 +881,9 @@ type fakeHealth struct {
 	DB     bool
 	Ver    string
 	Code   int
+	// Requests counts requests served, so a test can tell when a wait is
+	// a few polls deep.
+	Requests int
 }
 
 func newFakeHealth(t *testing.T, ver string) *fakeHealth {
@@ -553,6 +891,7 @@ func newFakeHealth(t *testing.T, ver string) *fakeHealth {
 	f.srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		f.mu.Lock()
 		defer f.mu.Unlock()
+		f.Requests++
 		// The suite and the poller both hit the install; only the health
 		// endpoint shape is allowed.
 		if !strings.HasSuffix(r.URL.Path, "/api/v1/health") {
@@ -571,6 +910,19 @@ func newFakeHealth(t *testing.T, ver string) *fakeHealth {
 func (f *fakeHealth) set(ver string) {
 	f.mu.Lock()
 	f.Ver = ver
+	f.mu.Unlock()
+}
+
+// requestCount reports requests served so far.
+func (f *fakeHealth) requestCount() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.Requests
+}
+
+func (f *fakeGH) setMainSha(sha string) {
+	f.mu.Lock()
+	f.MainSha = sha
 	f.mu.Unlock()
 }
 
@@ -620,7 +972,7 @@ type stack struct {
 }
 
 func newStack(t *testing.T, tag string, cfgOver func(*Config)) *stack {
-	gh := newFakeGH(t, tag, "sha123")
+	gh := newFakeGH(t, tag, fakeCommitSha)
 	gl := newFakeGL(t)
 	staging := newFakeHealth(t, strings.TrimPrefix(tag, "v"))
 	prod := newFakeHealth(t, strings.TrimPrefix(tag, "v"))
@@ -673,6 +1025,9 @@ func (s *stack) reload() {
 		StatePath: s.cfg.StateFile,
 		Logf:      func(string, ...any) {},
 	}
+	s.p.GH.OnPoll = s.p.refreshLine
+	s.p.Staging.OnPoll = s.p.refreshLine
+	s.p.Production.OnPoll = s.p.refreshLine
 }
 
 func (s *stack) phase(tag string) string {
@@ -720,7 +1075,7 @@ const deployFileStagingBumped = `resourceTemplates:
   targets:
   - namespace:
       $ref: /services/pulp/namespaces/pulp-stage.a.yml
-    ref: v0.1.0
+    ref: ` + fakeCommitSha + `
     parameters:
       BRIDGE_IMAGE: "ghcr.io/alcove-ai/alcove-bridge"
       BRIDGE_IMAGE_TAG: "0.1.0"
@@ -756,7 +1111,7 @@ const deployFileProductionBumped = `resourceTemplates:
       SKIFF_IMAGE: "ghcr.io/alcove-ai/alcove-skiff-base:0.0.9"
   - namespace:
       $ref: /services/pulp/namespaces/pulp-stage.b.yml
-    ref: v0.1.0
+    ref: ` + fakeCommitSha + `
     parameters:
       BRIDGE_IMAGE: "ghcr.io/alcove-ai/alcove-bridge"
       BRIDGE_IMAGE_TAG: "0.1.0"

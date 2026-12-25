@@ -71,7 +71,7 @@ func (w *simWorld) step() {
 		if was != cur {
 			continue // conflict: the merge bot cannot land it
 		}
-		next, err := BumpDeployFile(gl.RawFile, ns, tag)
+		next, err := BumpDeployFile(gl.RawFile, ns, tag, fakeCommitSha)
 		if err != nil {
 			w.badness = append(w.badness, err.Error())
 			continue
@@ -131,7 +131,7 @@ func simulate(t *testing.T, seed int64) {
 		s.gh.mu.Lock()
 		s.gh.Releases = nil
 		for i := len(tags) - 1; i >= 0; i-- {
-			s.gh.Releases = append(s.gh.Releases, Release{Tag: tags[i], Sha: "sha123"})
+			s.gh.Releases = append(s.gh.Releases, Release{Tag: tags[i], Sha: fakeCommitSha})
 		}
 		s.gh.mu.Unlock()
 	}

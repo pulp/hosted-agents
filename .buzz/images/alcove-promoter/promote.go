@@ -24,6 +24,13 @@ var errSuperseded = errors.New("release superseded")
 // caller nudges alcove-dev once and the next tick checks again.
 var errSlow = errors.New("release is slow, not failed")
 
+// errChecksFailed is the sentinel for "the promotion merge request's own
+// checks failed": its pipeline, or the external status checks GitLab gates
+// the merge on (the AppSRE merge check). Like slow, the release keeps its
+// place — a check can fail for reasons outside this change — but unlike
+// slow it is a failure on record, woken at once with its own code.
+var errChecksFailed = errors.New("merge request checks failed")
+
 // maxTickFailures is how many ticks in a row may end in an error for one
 // release before it stops (staging phases) or puts production on hold
 // (production phases) and wakes alcove-dev. Blips are retried well past a
@@ -51,6 +58,12 @@ type Promoter struct {
 	// performed, and steps that need the write to have happened (an MR
 	// merging, a rollout landing) are assumed and said so in the log.
 	rehearsing bool
+
+	// lastLinePost is the last posted line status per context, keyed
+	// "head state description". GitHub caps a context at 1000 statuses per
+	// commit, so an unchanged status is never reposted; a pod restart
+	// reposts once.
+	lastLinePost map[string]string
 }
 
 func (p *Promoter) logf(format string, args ...any) {
@@ -86,6 +99,9 @@ func (p *Promoter) Tick() error {
 	sort.SliceStable(rels, func(i, j int) bool {
 		return compareTags(rels[i].Tag, rels[j].Tag) < 0
 	})
+	// The line statuses go up whatever else happens this tick: the queue
+	// reads them even when the tick ends early or processes nothing.
+	defer p.postLineState(rels)
 	var held Release
 	slow := false
 	for _, rel := range rels {
@@ -140,6 +156,19 @@ func (p *Promoter) finishTick(err error) error {
 // ticks means something will not fix itself, and it must not fail silently
 // in the pod log while blocking every later release.
 func (p *Promoter) tickOne(rel Release, phase string) error {
+	// The release's commit is resolved before anything can stop, slow or
+	// hold the release, so a wake never carries target_commitish ("main")
+	// as its status target: GitHub refuses it and the wake is retried for
+	// ever. A tag that cannot be read leaves the sha empty; the wake is
+	// then owed by tag and resolved at the post.
+	if !isCommitSha(rel.Sha) {
+		if sha, terr := p.GH.TagCommit(rel.Tag); terr == nil {
+			rel.Sha = sha
+		} else {
+			p.logf("resolve %s for the wake: %v", rel.Tag, terr)
+			rel.Sha = ""
+		}
+	}
 	err := p.process(rel, phase)
 	if errors.Is(err, errSlow) {
 		// Slow is not failed: the release keeps its place, its failure
@@ -279,11 +308,12 @@ func (p *Promoter) stop(rel Release, code, detail string) error {
 // wake says whether health never answered at all or named a version.
 func (p *Promoter) stopWake(rel Release, code, detail, wake string) error {
 	p.logf("stopping %s: %s: %s", rel.Tag, code, detail)
-	p.State.Set(rel.Tag, ReleaseState{Phase: PhaseStopped, Note: code + ": " + detail})
+	p.State.Set(rel.Tag, ReleaseState{Phase: PhaseStopped, Note: code + ": " + detail,
+		StoppedAt: time.Now().UTC()})
 	// A stopped release never leaves an open promotion MR behind: it
 	// carries /lgtm and the merge bot can land it later.
 	p.closePromotionMRs(rel.Tag)
-	p.oweWake(rel.Sha, "failure", wake)
+	p.oweWake(rel, "failure", wake)
 	if err := p.save(); err != nil {
 		return err
 	}
@@ -312,7 +342,7 @@ func (p *Promoter) holdProduction(rel Release, code, detail string) error {
 	p.State.ProductionHold = true
 	p.State.HoldTag = rel.Tag
 	p.State.Set(rel.Tag, st)
-	p.oweWake(rel.Sha, "failure", "PROMOTER production hold: "+code)
+	p.oweWake(rel, "failure", "PROMOTER production hold: "+code)
 	if err := p.save(); err != nil {
 		return err
 	}
@@ -322,9 +352,16 @@ func (p *Promoter) holdProduction(rel Release, code, detail string) error {
 
 // oweWake records a status the promoter owes alcove-dev. It is saved to the
 // state file BEFORE any post is attempted, so a post that never lands is
-// retried on later ticks instead of being lost.
-func (p *Promoter) oweWake(sha, state, description string) {
+// retried on later ticks instead of being lost. The wake is owed by tag;
+// the sha is filled in only when it is a real commit, never the
+// target_commitish placeholder, and a missing one is resolved at the post.
+func (p *Promoter) oweWake(rel Release, state, description string) {
+	sha := rel.Sha
+	if !isCommitSha(sha) {
+		sha = ""
+	}
 	p.State.WakeOwed = append(p.State.WakeOwed, WakeSignal{
+		Tag:         rel.Tag,
 		Sha:         sha,
 		Context:     "alcove-promoter/wake",
 		State:       state,
@@ -332,15 +369,53 @@ func (p *Promoter) oweWake(sha, state, description string) {
 	})
 }
 
+// isCommitSha says whether s is a commit sha: forty hex characters. The
+// GitHub release's target_commitish is the text "main" on our releases and
+// must never be used as a status target.
+func isCommitSha(s string) bool {
+	if len(s) != 40 {
+		return false
+	}
+	for _, c := range s {
+		if !strings.ContainsRune("0123456789abcdef", c) {
+			return false
+		}
+	}
+	return true
+}
+
 // postOwedWakes tries the owed wake statuses in order; each one that lands
-// is dropped. Ones that fail stay owed for the next tick.
+// is dropped. Ones that fail stay owed for the next tick. A wake without a
+// commit is resolved from its tag at the post; a legacy wake with neither
+// (a sha of "main" from before tags were recorded) is mapped to the one
+// stopped or held release it can belong to, and dropped with a log line
+// when even that cannot be decided.
 func (p *Promoter) postOwedWakes() {
 	if len(p.State.WakeOwed) == 0 {
 		return
 	}
 	var still []WakeSignal
 	for _, w := range p.State.WakeOwed {
-		if err := p.GH.PostStatus(w.Sha, w.Context, w.State, w.Description); err != nil {
+		sha := w.Sha
+		if !isCommitSha(sha) {
+			tag := w.Tag
+			if tag == "" {
+				tag = p.legacyWakeTag(w)
+			}
+			if tag == "" {
+				continue // dropped, logged in legacyWakeTag
+			}
+			resolved, terr := p.GH.TagCommit(tag)
+			if terr != nil {
+				p.logf("wake for %s still owed: resolve tag: %v", tag, terr)
+				w.Tag = tag
+				still = append(still, w)
+				continue
+			}
+			w.Tag = tag
+			sha = resolved
+		}
+		if err := p.GH.PostStatus(sha, w.Context, w.State, w.Description); err != nil {
 			p.logf("wake status still owed: %v", err)
 			still = append(still, w)
 		}
@@ -355,18 +430,43 @@ func (p *Promoter) postOwedWakes() {
 	}
 }
 
+// legacyWakeTag maps an owed wake that carries no tag of its own to the
+// release it stopped or held. Wakes like this were recorded before the tag
+// was part of the signal, with the placeholder "main" as the sha. When
+// exactly one release in the state is stopped or held, the wake is its;
+// with none, or more than one, nobody can say, and the wake is dropped
+// with a log line instead of guessed at.
+func (p *Promoter) legacyWakeTag(w WakeSignal) string {
+	var candidates []string
+	for tag, st := range p.State.Releases {
+		if st.Phase == PhaseStopped || st.Phase == PhaseProdHold {
+			candidates = append(candidates, tag)
+		}
+	}
+	if len(candidates) == 1 {
+		p.logf("wake for %s carries no tag; mapped to the one stopped or held release", candidates[0])
+		return candidates[0]
+	}
+	p.logf("dropping owed wake with no tag and sha %q (%s): %d stopped or held releases",
+		w.Sha, w.Description, len(candidates))
+	return ""
+}
+
 func (p *Promoter) process(rel Release, phase string) error {
 	tag := rel.Tag
 
 	// The release's commit is resolved once, here, for every phase: the
 	// GitHub release's target_commitish is the text "main" on our releases
 	// and must never be used as a status target. A wake posted on "main"
-	// is refused by GitHub and retried forever.
-	sha, err := p.GH.TagCommit(tag)
-	if err != nil {
-		return fmt.Errorf("resolve tag %s: %w", tag, err)
+	// is refused by GitHub and retried forever. tickOne usually resolved it
+	// already; this stays for any caller that comes in without a sha.
+	if !isCommitSha(rel.Sha) {
+		var terr error
+		rel.Sha, terr = p.GH.TagCommit(tag)
+		if terr != nil {
+			return fmt.Errorf("resolve tag %s: %w", tag, terr)
+		}
 	}
-	rel.Sha = sha
 
 	// The downgrade refusal runs before anything that waits, in both
 	// directions: an old release must not sit through half an hour of
@@ -505,6 +605,9 @@ func (p *Promoter) staging(rel Release, phase string) error {
 		}
 		if mr.State != "merged" {
 			if err := p.waitMR(mr, p.Cfg.MRTimeout); err != nil {
+				if errors.Is(err, errChecksFailed) {
+					return p.checksFailedWake(rel, "staging_mr_checks_failed", err.Error())
+				}
 				if errors.Is(err, errSlow) {
 					return p.slowWake(rel, "staging_mr_slow", err.Error())
 				}
@@ -581,6 +684,9 @@ func (p *Promoter) promoteProduction(rel Release) error {
 		}
 		if mr.State != "merged" {
 			if err := p.waitMR(mr, p.Cfg.MRTimeout); err != nil {
+				if errors.Is(err, errChecksFailed) {
+					return p.checksFailedWake(rel, "production_mr_checks_failed", err.Error())
+				}
 				if errors.Is(err, errSlow) {
 					return p.slowWake(rel, "prod_mr_slow", err.Error())
 				}
@@ -624,6 +730,7 @@ func (p *Promoter) waitMR(mr *mrInfo, timeout time.Duration) error {
 	}
 	deadline := time.Now().Add(timeout)
 	for {
+		p.refreshLine()
 		if mr.State == "merged" {
 			return nil
 		}
@@ -644,6 +751,14 @@ func (p *Promoter) waitMR(mr *mrInfo, timeout time.Duration) error {
 			continue
 		}
 		mr.State = next.State
+		// Failed checks are not slow: the merge bot will never land this
+		// merge request, and waiting the timeout out hides the failure. The
+		// caller wakes alcove-dev with its own code; the release keeps its
+		// place, because a check can also fail for reasons outside this
+		// change.
+		if mr.State == "opened" && mrChecksFailed(next) {
+			return fmt.Errorf("%w: MR !%d", errChecksFailed, mr.IID)
+		}
 	}
 }
 
@@ -657,13 +772,37 @@ func (p *Promoter) slowWake(rel Release, code, detail string) error {
 	if !st.SlowWarned {
 		st.SlowWarned = true
 		p.State.Set(rel.Tag, st)
-		p.oweWake(rel.Sha, "pending", "PROMOTER slow: "+code)
+		p.oweWake(rel, "pending", "PROMOTER slow: "+code)
 		if err := p.save(); err != nil {
 			return err
 		}
 		p.postOwedWakes()
 	}
 	p.logf("%s is slow (%s: %s); keeping it and checking again next tick", rel.Tag, code, detail)
+	return errSlow
+}
+
+// checksFailedWake wakes alcove-dev at once about a promotion merge request
+// whose own checks failed — its pipeline or the external status checks —
+// instead of letting it look slow until the timeout runs out. Like slow,
+// the release keeps its place and its failure streak: a check can also
+// fail for reasons outside this change, and the next release must not be
+// blocked by this one. The wake is posted once per release; the status is
+// public, so it carries the fixed reason code only, and the detail goes in
+// the pod log.
+func (p *Promoter) checksFailedWake(rel Release, code, detail string) error {
+	st := p.State.Get(rel.Tag)
+	if !st.ChecksWarned {
+		st.ChecksWarned = true
+		p.State.Set(rel.Tag, st)
+		p.oweWake(rel, "failure", "PROMOTER: "+code)
+		if err := p.save(); err != nil {
+			return err
+		}
+		p.postOwedWakes()
+	}
+	p.logf("%s's merge request checks failed (%s: %s); keeping the release and checking again next tick",
+		rel.Tag, code, detail)
 	return errSlow
 }
 
@@ -831,7 +970,7 @@ func (p *Promoter) ensureMR(rel Release, target, namespace string, live *HealthP
 	if raw, err = p.GL.rawFile(ref, p.Cfg.DeployFile); err != nil {
 		return nil, false, err
 	}
-	edited, err := BumpDeployFile(raw, namespace, tag)
+	edited, err := BumpDeployFile(raw, namespace, tag, rel.Sha)
 	if err != nil {
 		return nil, false, err
 	}
@@ -849,13 +988,21 @@ func (p *Promoter) ensureMR(rel Release, target, namespace string, live *HealthP
 	if p.GL.DryRun {
 		p.logf("DRY: deploy file write for %s, diff:\n%s", target, lineDiff(raw, edited))
 	}
-	// Branch from the pinned sha, not from the fork's own branch: forks
-	// lag, and a lagging base would leak reversions into the merge
-	// request.
-	if err := p.GL.ensureBranch(branch, ref); err != nil {
-		return nil, false, err
+	// Branch and commit in one call, started from the pinned upstream sha:
+	// the fork lags behind upstream, so a branch cut from the fork's own
+	// head would fail or leak reversions. A leftover branch from an
+	// earlier try must not block the write, so the branch is forced onto
+	// the pinned sha — but never while a merge request is open from it:
+	// GitLab refuses the unforced commit with "already exists", the tick
+	// fails with that message in the pod log, and the release stops with
+	// it after ten ticks rather than moving a live review's source.
+	force := true
+	if open, oerr := p.GL.openMRForBranch(branch); oerr != nil {
+		return nil, false, oerr
+	} else if open {
+		force = false
 	}
-	if err := p.GL.commitFile(branch, p.Cfg.DeployFile, edited, title); err != nil {
+	if err := p.GL.commitBranch(branch, p.Cfg.DeployFile, edited, title, ref, force); err != nil {
 		return nil, false, err
 	}
 	mr, err := p.GL.createMR(title, branch)
@@ -870,7 +1017,10 @@ func (p *Promoter) ensureMR(rel Release, target, namespace string, live *HealthP
 
 // deployedVersion reads what the target already runs from two sources: the
 // deploy file, which is the source of truth (its target block's ref and
-// BRIDGE_IMAGE_TAG), and the health endpoint, which only adds. Health that
+// BRIDGE_IMAGE_TAG), and the health endpoint, which only adds. The ref the
+// promoter writes is the release's 40-hex commit, which names no version,
+// so the version comes from BRIDGE_IMAGE_TAG; a vX.Y.Z tag in the ref, from
+// a promotion before the commit-ref change, still names one. Health that
 // does not answer, or answers without a usable version, is logged and
 // skipped: a broken install is exactly the case where health cannot be
 // read, and the release that fixes it must still go through. Only a deploy
@@ -878,8 +1028,10 @@ func (p *Promoter) ensureMR(rel Release, target, namespace string, live *HealthP
 // nothing is written and the tick retries.
 func (p *Promoter) deployedVersion(target, namespace string, live *HealthPoller, raw string) (string, error) {
 	var newest string
-	// The deploy file first: the source of truth for what is deployed.
-	if cur, ok := CurrentTargetRef(raw, namespace); ok && cur != "main" {
+	// The deploy file first: the source of truth for what is deployed. A
+	// commit ref is the normal pinned state and says nothing about the
+	// version on its own; the image tag below does.
+	if cur, ok := CurrentTargetRef(raw, namespace); ok && cur != "main" && !isCommitSha(cur) {
 		if usableVersion(cur) {
 			newest = cur
 		} else {

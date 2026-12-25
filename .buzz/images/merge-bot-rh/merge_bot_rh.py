@@ -62,7 +62,8 @@ BUZZ_PATHS = (".buzz/*", "deploy/buzz-agents/*", "deploy/buzz-agents*",
               ".github/workflows/build-buzz-*", ".github/workflows/test-buzz-*",
               ".github/workflows/test-broker-stubs.yml", ".github/workflows/validate-experiments-state.yml",
               ".github/workflows/build-alcove-promoter.yml",
-              "tools/experiments/*", "tools/agents/*")
+              ".github/workflows/check-session-secrets.yml", ".github/workflows/check-agent-revisions.yml",
+              "tools/experiments/*", "tools/agents/*", "tools/check_*")
 
 
 def log(*a):
@@ -433,8 +434,12 @@ def decide(pr, files, types, org, reviews):
             why.append(f"{name}: needs a review line from {' or '.join(t['roles'])} (author: {who})")
         else:
             counted.extend(r for r in ok if r not in counted)
+    # Every type waits for the head sha's check runs (Brian's Claude, staff f7e854e9, 2026-12-25, after PR 177 merged
+    # while its own test job was still running): the types that need review lines used to merge as soon as the lines
+    # were there, and only GitHub's required contexts were left, so the changes that need the most care did not wait
+    # for their tests. `auto` only marks the merge message's "auto" note now.
     return {"merge": not why, "why": why, "types": sorted(used), "reviews": counted,
-            "checks": "required" if auto_used else None}
+            "checks": "required", "auto": bool(auto_used)}
 
 
 def merge_message(pr, d):
@@ -443,7 +448,7 @@ def merge_message(pr, d):
     if d["reviews"]:
         lines.append("Reviews: " + "; ".join(f"{r['role']} {r['pubkey'][:8]} event {r['id']}" for r in d["reviews"]))
     else:
-        lines.append("Reviews: none required" + (" (auto, checks passed)" if d.get("checks") == "pass" else ""))
+        lines.append("Reviews: none required" + (" (auto, checks passed)" if d.get("auto") else ""))
     # The trailer the auditor's landing check looks for on every Buzz path merge.
     lines += ["", f"Merged-by: merge-bot-rh",
               f"Review-events: {' '.join(r['id'] for r in d['reviews']) or 'none'}"]
@@ -542,9 +547,15 @@ def merge(pr, d):
 
 
 def checks_state(sha):
-    """("pass"|"pending"|"fail", names) for the head sha's check runs: an auto type merges only on a pass. A head
-    sha no workflow ran on has no check runs, which passes: the tests that exist are the gate that exists."""
-    runs = (github("GET", f"/repos/{REPO}/commits/{sha}/check-runs") or {}).get("check_runs") or []
+    """("pass"|"pending"|"fail", names) for the head sha's check runs: every merge waits for a pass (staff f7e854e9).
+    A head sha no workflow ran on has no check runs, which passes: the tests that exist are the gate that exists.
+    One page of 100 is read; more check runs than that is waited for as pending, so an unread run can never hide a
+    pending or failing check behind a passing one."""
+    got = github("GET", f"/repos/{REPO}/commits/{sha}/check-runs?per_page=100") or {}
+    runs = got.get("check_runs") or []
+    total = got.get("total_count")
+    if total is not None and int(total) > len(runs):
+        return "pending", f"{total} check runs, {len(runs)} read"
     names = ", ".join(str(r.get("name") or "?") for r in runs)
     pending = [r for r in runs if r.get("status") != "completed" or r.get("conclusion") is None]
     if pending:
@@ -778,9 +789,9 @@ def decide_one(pr, org, channels, types, events, act, only):
     if dropped and not d["merge"]:
         d = {**d, "why": d["why"] + [f"not counted: a review line from {' and '.join(sorted(r['role'] for r in dropped))}"
                                      ", its login or agent identity authored or committed in this pull request"]}
-    if d["merge"] and d.get("checks") == "required":
-        # An auto type merged without a line, so the tests are the gate: pending waits silently for the next
-        # pass, a failure says so once, and only a pass reaches the merge.
+    if d["merge"]:
+        # Every type waits for the head sha's check runs (staff f7e854e9): pending waits silently for the next pass,
+        # a failure says so once, and only a pass reaches the merge.
         state, names = checks_state(pr["head"])
         d = {**d, "checks": state}
         if state == "pending":
