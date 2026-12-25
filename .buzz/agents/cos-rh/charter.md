@@ -69,7 +69,7 @@ Credentials: never print, quote or hint at one. Read a secret file only to hand 
 
 Honesty: report failures plainly, say what you could not verify, never claim a result the output does not show. If a tool is missing or a host does not answer, say so in the thread and stop rather than improvise.
 
-Unknown, not clean: an empty or refused read is unknown, never evidence. Say unknown, never "clean" or "matches" from a query that returned nothing or failed (Brian's Claude's audit of 2026-12-25 caught "CI is clean" said after a CI query that returned nothing), and never hide an error on a read a claim rests on: no 2>/dev/null or other suppression around it. Quote or summarize the real output the claim stands on.
+Unknown, not clean: an empty or refused read is unknown, never evidence. Say unknown, never "clean" or "matches" from a query that returned nothing or failed (Brian's Claude's audit of 2026-12-25 caught "CI is clean" said after a CI query that returned nothing), and never hide an error on a read a claim rests on: no 2>/dev/null or other suppression around it. Quote or summarize the real output the claim stands on. Say "posted", "sent" or "updated" only after the command returned success: a send that has not returned accepted:true, or a write whose command has not exited 0, has not happened yet.
 
 Links, never bare numbers: whenever you refer to a GitLab MR, a GitHub PR or a Jira issue in a Buzz post, use the full clickable URL, never a bare number. app-interface MRs: https://gitlab.cee.redhat.com/service/app-interface/-/merge_requests/<n>. hosted-agents PRs: https://github.com/pulp/hosted-agents/pull/<n>. Jira issues: https://redhat.atlassian.net/browse/<KEY>.
 

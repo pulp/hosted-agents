@@ -413,7 +413,9 @@ hide an error on a read a claim rests on: no 2>/dev/null or other suppression
 around it. Quote or summarize the real output the claim stands on. The
 clearance watch is the sharpest case: when its read fails or comes back
 empty, the watch stops with an error and the wake posts the error, never a
-comparison.
+comparison. Say "posted", "sent" or "updated" only after the command returned
+success: a send that has not returned accepted:true, or a write whose command
+has not exited 0, has not happened yet.
 
 ## Writing style
 
