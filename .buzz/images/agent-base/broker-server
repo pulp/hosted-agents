@@ -123,33 +123,43 @@ class StdioRelay(threading.Thread):
     def run(self):
         conn, _ = self.server.accept()
         self.server.close()
+        # A lost connection kills the process (today's rule), so the threads
+        # that talk to the socket raise here instead of dying silently.
+        self.dead = threading.Event()
+
+        def watched(fn, *args):
+            try:
+                fn(*args)
+            except OSError:
+                self.dead.set()
+
         try:
-            # Three pumps: the process's two streams out, the socket's
-            # channel 0 into its stdin.
             pumps = [
-                threading.Thread(target=self._pump, args=(conn, self.proc.stdout, 1), daemon=True),
-                threading.Thread(target=self._pump, args=(conn, self.proc.stderr, 2), daemon=True),
+                threading.Thread(target=watched, args=(self._pump, conn, self.proc.stdout, 1), daemon=True),
+                threading.Thread(target=watched, args=(self._pump, conn, self.proc.stderr, 2), daemon=True),
+                # The stdin loop is a thread of its own (staff review of PR
+                # 156): an MCP client keeps stdin open for the whole session,
+                # so if the tool dies mid-request the exit frame must still
+                # go out, which the old inline loop never reached.
+                threading.Thread(target=watched, args=(self._stdin_loop, conn), daemon=True),
             ]
             for t in pumps:
                 t.start()
-            stdin_open = True
-            while stdin_open:
-                header = self._recv_exact(conn, 5)
-                channel, length = header[0], int.from_bytes(header[1:], "big")
-                payload = self._recv_exact(conn, length) if length else b""
-                if channel == 0:
-                    if length == 0:
-                        self.proc.stdin.close()
-                        stdin_open = False
-                    else:
-                        self.proc.stdin.write(payload)
-                        self.proc.stdin.flush()
+            # Wait for the process to end, or for the connection to die;
+            # a lost connection kills it, as before.
+            while self.proc.poll() is None and not self.dead.wait(0.1):
+                pass
+            if self.proc.poll() is None:
+                self.proc.kill()
             rc = self.proc.wait()
-            # Wait for the pumps to send their EOF frames before the exit
-            # frame: the process has exited so its pipes are at EOF, and the
-            # pumps finish promptly, but without this join the exit frame can
-            # win the race and the client can close before the EOF frames.
-            for t in pumps:
+            if rc < 0:
+                # Killed by a signal: the client expects a positive code.
+                rc = 128 - rc
+            # Wait for the stream pumps to send their EOF frames before the
+            # exit frame: the process has exited so its pipes are at EOF, and
+            # the pumps finish promptly, but without this join the exit frame
+            # can win the race and the client can close before the EOF frames.
+            for t in pumps[:2]:
                 t.join()
             # The exit frame's payload is the 4 byte exit code (channel 3).
             conn.sendall(bytes([3]) + (4).to_bytes(4, "big") + rc.to_bytes(4, "big"))
@@ -159,6 +169,19 @@ class StdioRelay(threading.Thread):
             conn.close()
             if self.proc.poll() is None:
                 self.proc.kill()
+
+    def _stdin_loop(self, conn):
+        """The socket's channel 0 into the process's stdin, until EOF."""
+        while True:
+            header = self._recv_exact(conn, 5)
+            channel, length = header[0], int.from_bytes(header[1:], "big")
+            payload = self._recv_exact(conn, length) if length else b""
+            if channel == 0:
+                if length == 0:
+                    self.proc.stdin.close()
+                    return
+                self.proc.stdin.write(payload)
+                self.proc.stdin.flush()
 
     @staticmethod
     def _recv_exact(conn, n):

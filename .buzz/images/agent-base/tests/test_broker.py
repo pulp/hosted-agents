@@ -11,6 +11,7 @@ import json
 import os
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import unittest
@@ -319,6 +320,90 @@ class SpawnTest(unittest.TestCase):
         with self.assertRaises(urllib.error.HTTPError) as ctx:
             urllib.request.urlopen(req)
         self.assertEqual(ctx.exception.code, 403)
+
+    def spawn_sh_client(self):
+        # broker-client --stdio sh as a real process, stdin held open the
+        # way an MCP client holds it for the whole session.
+        self.server.stop()
+        self.server = ServerThread(tools=("sh",))
+        self.server.start()
+        return subprocess.Popen(
+            [sys.executable, os.path.join(BASE, "broker-client"),
+             "--stdio", "sh"],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE, env=dict(os.environ, BROKER_PORT=str(self.server.port)))
+
+    def test_stdio_tool_dies_with_stdin_open_still_exits(self):
+        # The mid-session death case (staff review of PR 156): the tool exits
+        # while the client's stdin is still open. The old server never left
+        # its stdin loop, so no exit frame came and the client hung forever.
+        # It must end by itself, with the tool's own exit code.
+        proc = self.spawn_sh_client()
+        proc.stdin.write(b"exit 3\n")
+        proc.stdin.flush()
+        # stdin stays open for the rest of the test: that is the case
+        try:
+            proc.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            self.fail("client hangs after the stdio tool dies with stdin open")
+        self.assertEqual(proc.returncode, 3, proc.stderr.read())
+
+    def test_stdio_signal_death_maps_to_128_plus_signal(self):
+        # A tool killed by a signal has a negative returncode, and the old
+        # rc.to_bytes(4, "big") raised OverflowError on it, so no exit frame
+        # was ever sent. It must map to 128 + signal (TERM -> 143).
+        proc = self.spawn_sh_client()
+        proc.stdin.write(b"kill -TERM $$\n")
+        proc.stdin.flush()
+        try:
+            proc.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            self.fail("client hangs after the stdio tool dies by signal")
+        self.assertEqual(proc.returncode, 143, proc.stderr.read())
+
+    def test_lost_connection_kills_process(self):
+        # Today's rule, kept: closing the connection kills the spawned tool.
+        # The sleeper publishes its pid, then sleeps; the test closes the
+        # socket without a stdin EOF and waits for that pid to disappear.
+        tmpdir = tempfile.mkdtemp()
+        script = os.path.join(tmpdir, "broker-test-sleeper")
+        pidfile = os.path.join(tmpdir, "pid")
+        with open(script, "w") as f:
+            f.write(f"#!/bin/sh\necho $$ > {pidfile}\nexec sleep 30\n")
+        os.chmod(script, 0o755)
+        old_path = os.environ["PATH"]
+        os.environ["PATH"] = tmpdir + os.pathsep + old_path
+        try:
+            self.server.stop()
+            self.server = ServerThread(tools=("broker-test-sleeper",))
+            self.server.start()
+            body = json.dumps({"tool": "broker-test-sleeper"}).encode()
+            req = urllib.request.Request(
+                f"http://127.0.0.1:{self.server.port}/spawn", data=body,
+                headers={"Content-Type": "application/json"})
+            with urllib.request.urlopen(req) as resp:
+                port = json.loads(resp.read())["port"]
+            import socket
+            conn = socket.create_connection(("127.0.0.1", port))
+            # No stdin EOF is ever sent: the connection is simply lost.
+            deadline = time.time() + 10
+            while not os.path.exists(pidfile) and time.time() < deadline:
+                time.sleep(0.05)
+            self.assertTrue(os.path.exists(pidfile), "sleeper never started")
+            pid = int(open(pidfile).read().strip())
+            conn.close()  # connection lost, no EOF: the tool must die
+            deadline = time.time() + 10
+            while time.time() < deadline:
+                try:
+                    os.kill(pid, 0)
+                except ProcessLookupError:
+                    return  # gone: the rule held
+                time.sleep(0.05)
+            self.fail("spawned tool survived the lost connection")
+        finally:
+            os.environ["PATH"] = old_path
 
 
 if __name__ == "__main__":
