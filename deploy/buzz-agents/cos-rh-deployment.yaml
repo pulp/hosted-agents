@@ -36,7 +36,7 @@ spec:
         # buzz-agent-cos-rh-v0.2.4 (base v0.3.4, the broker reach fixes),
         # pinned by registry digest like the other agents. Ends cos-tick's
         # 404 on promises.md: v0.2.2 predates the move to pulp/hosted-agents.
-        image: ghcr.io/pulp/buzz-agent-cos-rh@sha256:559db393b12476846707bdf904d901f138e55896d552066c59cef946283d4b7d  # v0.2.6, registry digest
+        image: ghcr.io/pulp/buzz-agent-cos-rh@sha256:2fd711b720f04c27dc7606a7f7c9a9902993447aa2ec9dbf4b92ab4b195c33f4  # v0.2.10, registry digest
         imagePullPolicy: IfNotPresent
         securityContext:
           allowPrivilegeEscalation: false
@@ -47,7 +47,7 @@ spec:
         - name: AGENT_SLUG
           value: cos-rh
         - name: AGENT_REVISION
-          value: v0.2.6
+          value: v0.2.10
         - name: AGENT_DEFINITION_REPO
           value: https://github.com/pulp/hosted-agents.git
         - name: AGENT_DEFINITION_REF
@@ -73,6 +73,14 @@ spec:
             secretKeyRef:
               name: maas
               key: token
+        # Phase 2 pair (leak-proofing): the nsec arrives by secretKeyRef, not a
+        # mounted Secret; the GitHub token lives only in the broker sidecar,
+        # which serves github-api and git-credential-broker on 127.0.0.1:8787.
+        - name: BUZZ_PRIVATE_KEY
+          valueFrom:
+            secretKeyRef:
+              name: agent-cos-rh
+              key: nsec
         - name: ANTHROPIC_MODEL
           value: rits/zai-org/glm-5-3
         - name: ANTHROPIC_DEFAULT_OPUS_MODEL
@@ -97,10 +105,6 @@ spec:
           value: localhost,127.0.0.1,.svc,.cluster.local,10.128.0.0/14,172.30.0.0/16
         - name: DISABLE_TELEMETRY
           value: '1'
-        - name: GITHUB_TOKEN_FILE
-          value: /run/secrets/github/token
-        - name: GITHUB_USERNAME_FILE
-          value: /run/secrets/github/username
         - name: AGENT_PUBKEY
           value: 6a14bf7b3d7259f77e5b40a4817a084b11002f54e585eda431c4befa5d150c0d
         - name: STAFF_CHANNEL
@@ -132,22 +136,16 @@ spec:
           mountPath: /home/agent
         - name: session
           mountPath: /run/agent-session
-        - name: agent-secret
-          mountPath: /run/secrets/agent
-          readOnly: true
-        - name: github-token
-          mountPath: /run/secrets/github
-          readOnly: true
       # The secret-broker sidecar (same pattern as PR 27's for PulpBot and
       # experiments-rh): the v0.2.4 image turns github-api and
       # git-credential-broker into broker stubs, and this container is the half
       # that holds the GitHub token and serves those allowlisted wrapper calls
       # on 127.0.0.1:8787, plus the transcript leak alarm. Same image as the
-      # session container, broker-start entrypoint. The session container keeps
-      # its mounts for now; moving them out entirely is the leak-proofing
-      # promise line's step, not this one.
+      # session container, broker-start entrypoint. The session container mounts
+      # no credential Secret (leak-proofing, staff 05d32ac1): its GitHub access
+      # is only this broker.
       - name: broker
-        image: ghcr.io/pulp/buzz-agent-cos-rh@sha256:559db393b12476846707bdf904d901f138e55896d552066c59cef946283d4b7d  # v0.2.6, registry digest
+        image: ghcr.io/pulp/buzz-agent-cos-rh@sha256:2fd711b720f04c27dc7606a7f7c9a9902993447aa2ec9dbf4b92ab4b195c33f4  # v0.2.10, registry digest
         imagePullPolicy: IfNotPresent
         command:
         - /usr/local/bin/broker-start
@@ -166,6 +164,9 @@ spec:
         # github-api reads the token from GITHUB_TOKEN_FILE, and
         # git-credential-broker falls back to it when no GH_TOKEN is mounted,
         # so the sidecar points both at the github-token Secret it alone mounts.
+        # git-credential-broker has no default path: without this variable in
+        # the broker container, git push from the session side stops working
+        # (staff 827aac35). The session container deliberately does not get it.
         - name: GITHUB_TOKEN_FILE
           value: /run/secrets/github/token
         # The alarm signs as this pod's agent identity and posts to cos-rh's
