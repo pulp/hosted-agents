@@ -303,6 +303,50 @@ class ForwardingTest(unittest.TestCase):
                         f"{other} is called by name from {name} but is not "
                         "in the Containerfile's chmod 0755 list")
 
+    def test_every_forwarding_tool_is_in_its_deployments_broker_tools(self):
+        # staff ef6d3a00 (Brian's Claude, 2026-12-25): reach-selftest was
+        # missing from the BROKER_TOOLS of experiments-rh and alcove-dev, so
+        # the broker refused it and the entrypoint's boot "|| true" hid the
+        # refusal. Every bin/ tool whose session path execs broker-client must
+        # be allowlisted in its own deployment, in BROKER_TOOLS or
+        # BROKER_SPAWN_TOOLS: the name the stub forwards under is the name the
+        # broker checks. gh-file-args forwards under the name of the tool whose
+        # argv it rewrites (gh or glab), so for it the test requires those two
+        # names instead of its own.
+        repo_root = os.path.dirname(os.path.dirname(IMAGES_SRC))
+        for agent in ("cos-rh", "auditor-rh", "pulpbot",
+                      "experiments-rh", "alcove-dev"):
+            dep = os.path.join(repo_root, "deploy", "buzz-agents",
+                               f"{agent}-deployment.yaml")
+            with open(dep) as f:
+                dep_src = f.read()
+            allowed = set()
+            for env in ("BROKER_TOOLS", "BROKER_SPAWN_TOOLS"):
+                m = re.search(rf"name: {env}\n\s+value: ([^\n]+)", dep_src)
+                if m:
+                    allowed.update(x.strip() for x in m.group(1).split(","))
+            image = os.path.join(IMAGES_SRC, f"buzz-agent-{agent}")
+            for name in sorted(os.listdir(os.path.join(image, "bin"))):
+                if not os.path.isfile(os.path.join(image, "bin", name)):
+                    continue
+                with open(os.path.join(image, "bin", name)) as f:
+                    src = f.read()
+                # the session-path forwards: bash `exec broker-client [flags] NAME`
+                fwd = set(re.findall(
+                    r'exec broker-client(?: --stdio)? "?([a-z0-9-]+)"?', src))
+                # python execvp with a literal tool name
+                fwd.update(re.findall(
+                    r'execvp\("broker-client", \["broker-client", "([a-z0-9-]+)"',
+                    src))
+                if not fwd and 'execvp("broker-client", ["broker-client", tool]' in src:
+                    fwd = {"gh", "glab"}
+                for tool in fwd:
+                    self.assertIn(
+                        tool, allowed,
+                        f"{agent}/bin/{name} forwards to broker tool '{tool}' "
+                        f"but it is not in {agent}-deployment.yaml "
+                        "BROKER_TOOLS/BROKER_SPAWN_TOOLS")
+
     def test_gh_body_guard_refusal_reaches_the_caller(self):
         # The whole broker path with the real guards: gh-file-args rewrites
         # nothing here (the body is inline), the current body is read with
