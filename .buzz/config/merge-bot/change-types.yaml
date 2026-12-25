@@ -54,6 +54,12 @@ types:
   paths: [.buzz/images/alcove-promoter/**, .github/workflows/build-alcove-promoter.yml,
           deploy/buzz-agents/alcove-promoter-*, deploy/buzz-agents/alcove-promoter*]
   review: {roles: *definition_reviewers, count: 2, one_of: *approvers}
+# The broker files guard the secrets of every agent, so they never merge on green checks alone, whatever the
+# author's role (Brian's Claude, staff a19b9d51, event 154aab56, 2026-12-25, after the first head of PR 155 merged
+# mid-review and reached main broken): a change to them needs a review line.
+- name: broker
+  paths: [.buzz/images/agent-base/broker-*]
+  review: {roles: *approvers}
 # Image contents (their builds and deploys are enforcement and deploy, both above or below).
 - name: images
   paths: [.buzz/images/**]
