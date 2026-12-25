@@ -64,7 +64,7 @@ spec:
         # buzz-agent-experiments-rh-v0.1.3 (built from 77e1b93, the PR 22
         # merge carrying the rds-pi and oc-ro wrappers), pinned by registry
         # digest like the other agents.
-        image: ghcr.io/pulp/buzz-agent-experiments-rh@sha256:6e2d015fa523308d8aa1175cc014b414d8614e4ac5c583691c729757be6cc375  # v0.1.10, registry digest
+        image: ghcr.io/pulp/buzz-agent-experiments-rh@sha256:88ea9fca9ae20a1bd632adfdbe867b2c5629e3062ef8afbc737c9b85664fdc81  # v0.1.11, registry digest
         imagePullPolicy: IfNotPresent
         securityContext:
           allowPrivilegeEscalation: false
@@ -168,7 +168,7 @@ spec:
       # container keeps its mounts for now; moving them out entirely is the
       # leak-proofing promise line's step, not this one.
       - name: broker
-        image: ghcr.io/pulp/buzz-agent-experiments-rh@sha256:6e2d015fa523308d8aa1175cc014b414d8614e4ac5c583691c729757be6cc375  # v0.1.10, registry digest
+        image: ghcr.io/pulp/buzz-agent-experiments-rh@sha256:88ea9fca9ae20a1bd632adfdbe867b2c5629e3062ef8afbc737c9b85664fdc81  # v0.1.11, registry digest
         imagePullPolicy: IfNotPresent
         command:
         - /usr/local/bin/broker-start
