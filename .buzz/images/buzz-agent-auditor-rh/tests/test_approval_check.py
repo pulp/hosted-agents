@@ -14,15 +14,17 @@ import unittest
 from pathlib import Path
 
 SCRIPT = Path(__file__).resolve().parents[1] / "bin" / "approval-check"
+CONFIG = Path(__file__).resolve().parents[4] / ".buzz/config/merge-bot/change-types.yaml"
 BC = "b2c27984dfa4d40e8a221f76015b51202856735a3e65df03e374114419d2b4db"
 COS = "6a14bf7b3d7259f77e5b40a4817a084b11002f54e585eda431c4befa5d150c0d"
 OTHER = "1" * 64
 EV = "e" * 64
 
 
-def load(gm=True, approvers=BC, self_keys=BC):
+def load(gm=True, approvers=BC, self_keys=BC, auto_roles="hosted-pulp-bot=cos-rh"):
     os.environ.update({"APPROVER_KEYS": approvers, "APPROVAL_CHANNELS": "c", "REVIEW_REPO": "pulp/hosted-agents",
-                       "SELF_REVIEW_KEYS": self_keys, "SELF_REVIEW_LOGIN": "bmbouter"})
+                       "SELF_REVIEW_KEYS": self_keys, "SELF_REVIEW_LOGIN": "bmbouter",
+                       "AUTO_LOGIN_ROLES": auto_roles})
     if gm:
         os.environ["GM_KEY"] = COS
     else:
@@ -421,6 +423,167 @@ class SelfReview(Repo):
         finally:
             ac.urllib.request.urlopen = saved
         self.assertEqual(seen[0], (f"https://api.github.com/repos/pulp/hosted-agents/commits/{sha}/pulls", None, 20))
+
+
+class ChangeTypesParser(unittest.TestCase):
+    """parse_change_types mirrors the bot's own change-types.yaml understanding, and refuses (None) anything
+    it does not fully recognize, so the auto line fails closed when the config grows."""
+
+    def test_the_real_config_parses_as_the_bot_sees_it(self):
+        ac = load()
+        types = ac.parse_change_types(CONFIG.read_text())
+        self.assertIsNotNone(types)
+        by = {t["name"]: t for t in types}
+        self.assertEqual([t["name"] for t in types],
+                         ["enforcement", "trust", "promoter", "images", "deploy", "staff", "definition", "docs"])
+        for name in ("images", "staff", "definition", "docs"):
+            self.assertIn("cos-rh", by[name]["auto"], name)
+        for name in ("enforcement", "trust", "promoter", "deploy"):
+            self.assertNotIn("cos-rh", by[name]["auto"], name)
+        # first match wins: the config paths are enforcement before images
+        self.assertEqual(next(t["name"] for t in types
+                              if any(ac._match(".buzz/config/merge-bot/change-types.yaml", p) for p in t["paths"])),
+                         "enforcement")
+        self.assertEqual(next(t["name"] for t in types
+                              if any(ac._match(".buzz/staff/promises.md", p) for p in t["paths"])), "staff")
+        self.assertEqual(next(t["name"] for t in types
+                              if any(ac._match("deploy/buzz-agents/pulpbot-deployment.yaml", p) for p in t["paths"])),
+                         "deploy")
+
+    def test_unknown_keys_and_odd_shapes_refuse(self):
+        ac = load()
+        self.assertIsNone(ac.parse_change_types("types:\n- name: x\n  paths: [a]\n  new_key: 1\n"))
+        self.assertIsNone(ac.parse_change_types("types:\n- name: x\n  review: {roles: [a], weird: 2}\n"))
+        self.assertIsNone(ac.parse_change_types("types:\n- name: x\n  auto: *undefined\n"))
+        self.assertIsNone(ac.parse_change_types("not a yaml file at all:\n"))
+        self.assertEqual(ac.parse_change_types("types: []\n"), [])
+
+
+BOT_BODY = ("Change types: staff\nReviews: none required (auto, checks passed)\n"
+            "\nMerged-by: merge-bot-rh\nReview-events: none")
+
+
+class AutoNone(Repo):
+    """The bot's 'Reviews: none required (auto, checks passed)' line counts only when GitHub shows the
+    commit as the bot's own verified merge and the changed files themselves work out to auto types
+    (Brian's Claude's audit ask of 2026-12-25); every other case, deploy paths included, is BAD."""
+
+    def setUp(self):
+        super().setUp()
+        # the change types the judge reads at the commit: the real config, present in the parent tree
+        cfg = self.r / ".buzz/config/merge-bot"
+        cfg.mkdir(parents=True)
+        (cfg / "change-types.yaml").write_text(CONFIG.read_text())
+        git(self.r, "add", ".buzz")
+        git(self.r, "commit", "-q", "-m", "config")
+
+    def bot_squash(self, path, body=BOT_BODY, subject="merge-bot-rh merged #12 at x (#12)"):
+        git(self.r, "checkout", "-q", "-b", "pr")
+        p = self.r / path
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text("changed\n")
+        git(self.r, "add", path)
+        git(self.r, "commit", "-q", "-m", "pr change")
+        head = git(self.r, "rev-parse", "HEAD")
+        git(self.r, "checkout", "-q", "main")
+        return self.squash(head, body, subject=subject)
+
+    def stub(self, ac, author="hosted-pulp-bot", committer="web-flow", verified=True,
+             pr_author="hosted-pulp-bot", head_repo="pulp/hosted-agents", fail_meta=None, fail_pulls=None):
+        ac.commit_meta = lambda sha: ((author, committer, verified, None) if not fail_meta
+                                      else (None, None, None, fail_meta))
+        ac.commit_pulls = lambda sha: (([{"number": 12, "user": {"login": pr_author}, "merge_commit_sha": sha,
+                                          "head": {"sha": "h" * 40, "repo": {"full_name": head_repo}}}], None)
+                                       if not fail_pulls else (None, fail_pulls))
+
+    def test_the_bots_auto_merge_of_a_staff_file_is_ok(self):
+        ac = load()
+        sha = self.bot_squash(".buzz/staff/promises.md")
+        self.stub(ac)
+        self.assertEqual(ac.check_commit(sha)[:2],
+                         ("OK", "auto (merge-bot-rh, change type auto for the role)"))
+
+    def test_the_same_line_on_a_deploy_change_is_bad(self):
+        ac = load()
+        sha = self.bot_squash("deploy/buzz-agents/pulpbot-deployment.yaml")
+        self.stub(ac)
+        status, why, _ = ac.check_commit(sha)
+        self.assertEqual(status, "BAD")
+        self.assertIn("deploy/buzz-agents/pulpbot-deployment.yaml is type deploy, not auto for cos-rh", why)
+
+    def test_a_direct_push_with_the_line_is_bad(self):
+        ac = load()
+        sha = self.bot_squash(".buzz/staff/promises.md")
+        self.stub(ac, committer="hosted-pulp-bot", verified=False)
+        status, why, _ = ac.check_commit(sha)
+        self.assertEqual(status, "BAD")
+        self.assertIn("not web-flow", why)
+
+    def test_an_unverified_merge_with_the_line_is_bad(self):
+        ac = load()
+        sha = self.bot_squash(".buzz/staff/promises.md")
+        self.stub(ac, verified=False)
+        status, why, _ = ac.check_commit(sha)
+        self.assertEqual(status, "BAD")
+        self.assertIn("signature is not verified", why)
+
+    def test_a_login_the_config_does_not_map_is_bad(self):
+        ac = load()
+        sha = self.bot_squash(".buzz/staff/promises.md")
+        self.stub(ac, author="bmbouter", pr_author="bmbouter")
+        status, why, _ = ac.check_commit(sha)
+        self.assertEqual(status, "BAD")
+        self.assertIn("not a login AUTO_LOGIN_ROLES maps", why)
+
+    def test_a_pull_from_a_fork_with_the_line_is_bad(self):
+        ac = load()
+        sha = self.bot_squash(".buzz/staff/promises.md")
+        self.stub(ac, head_repo="someone/hosted-agents")
+        status, why, _ = ac.check_commit(sha)
+        self.assertEqual(status, "BAD")
+        self.assertIn("forks never merge on auto", why)
+
+    def test_an_unreadable_github_is_bad_not_ok(self):
+        ac = load()
+        sha = self.bot_squash(".buzz/staff/promises.md")
+        self.stub(ac, fail_meta="GitHub API: HTTPError")
+        status, why, _ = ac.check_commit(sha)
+        self.assertEqual(status, "BAD")
+        self.assertIn("commit not readable on GitHub", why)
+        self.stub(ac, fail_pulls="GitHub API: HTTPError")
+        status, why, _ = ac.check_commit(sha)
+        self.assertEqual(status, "BAD")
+        self.assertIn("pull request not bound", why)
+
+    def test_without_auto_login_roles_the_line_counts_nowhere(self):
+        ac = load(auto_roles="")
+        sha = self.bot_squash(".buzz/staff/promises.md")
+        self.stub(ac)
+        status, why, _ = ac.check_commit(sha)
+        self.assertEqual(status, "BAD")
+        self.assertIn("counts nowhere", why)
+
+    def test_a_hand_written_line_on_a_commit_with_no_change_types_file_is_bad(self):
+        ac = load()
+        sha = self.bot_squash(".buzz/staff/promises.md")
+        git(self.r, "checkout", "-q", "-b", "pr2")
+        git(self.r, "rm", "-q", ".buzz/config/merge-bot/change-types.yaml")
+        git(self.r, "commit", "-q", "-m", "drop the config")
+        head = git(self.r, "rev-parse", "HEAD")
+        git(self.r, "checkout", "-q", "main")
+        sha = self.squash(head, BOT_BODY)
+        self.stub(ac)
+        status, why, _ = ac.check_commit(sha)
+        self.assertEqual(status, "BAD")
+        self.assertIn("not readable at the commit", why)
+
+    def test_a_file_matching_no_type_is_bad(self):
+        ac = load()
+        sha = self.bot_squash("not/in/any/type.txt")
+        self.stub(ac)
+        status, why, _ = ac.check_commit(sha)
+        self.assertEqual(status, "BAD")
+        self.assertIn("matches no change type", why)
 
 
 if __name__ == "__main__":

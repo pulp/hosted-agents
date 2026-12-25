@@ -39,6 +39,19 @@ For each commit in the range (merges skipped):
              trusted. It covers merge-bot-rh's squash merges and Brian's
              Claude's admin merges that cite their review line.
   MISSING no "Approved by" line, or only short ids, and no review line.
+  OK      also: merge-bot-rh's squash merges of change types that need no
+          review line, whose body says "Reviews: none required (auto,
+          checks passed)". The text is never believed alone: the commit
+          must be a GitHub merge (committer web-flow, signature verified)
+          whose author is a login AUTO_LOGIN_ROLES maps to a role, bound to
+          exactly one pull request merged as that commit from this same
+          repository, and the commit's changed files must each work out to
+          a change type in .buzz/config/merge-bot/change-types.yaml (read
+          at the commit itself, first match wins, the same path matching
+          merge-bot-rh uses) whose auto list carries that role. Anything
+          else, including a deploy or trust path, is BAD with the reason,
+          so a hand-written "none required" line on a commit that needed a
+          review is still caught.
   BAD     every named id failed one of the checks above; the reason is printed.
 
   SELF-REVIEW  a record, not a finding: printed after an OK line when the event
@@ -80,6 +93,10 @@ Configuration, all from the environment:
                      as SELF-REVIEW when the PR author is SELF_REVIEW_LOGIN
                      (unset: no SELF-REVIEW lines)
   SELF_REVIEW_LOGIN  GitHub login of the author those keys belong to
+  AUTO_LOGIN_ROLES   comma separated login=role pairs whose pull requests may
+                     merge on the auto line (unset: the auto line counts
+                     nowhere). The role must sit in the change type's auto
+                     list, exactly as merge-bot-rh decides it.
   CLOCK_SLACK        seconds a yes may postdate its commit (default 300)
   BUZZ               path to the buzz CLI (default: buzz); it needs
                      BUZZ_RELAY_URL and BUZZ_PRIVATE_KEY for an identity that
@@ -183,6 +200,15 @@ REVIEW_REPO = os.environ.get("REVIEW_REPO", "pulp/hosted-agents").strip()
 SELF_KEYS = _keys("SELF_REVIEW_KEYS")
 SELF_LOGIN = os.environ.get("SELF_REVIEW_LOGIN", "").strip().lower()
 SCOPE_PATHS = [p.strip() for p in os.environ.get("SCOPE_PATHS", "").split(",") if p.strip()]
+# logins whose squash merges may land on the auto line, mapped to the role the
+# change types check against (hosted-pulp-bot is cos-rh, the org chart's mapping)
+AUTO_LOGIN_ROLES = {}
+for pair in os.environ.get("AUTO_LOGIN_ROLES", "").split(","):
+    if "=" in pair:
+        login, role = pair.split("=", 1)
+        AUTO_LOGIN_ROLES[login.strip().lower()] = role.strip()
+AUTO_NONE = re.compile(r"reviews:\s*none required \(auto, checks passed\)", re.I)
+TYPES_PATH = ".buzz/config/merge-bot/change-types.yaml"
 
 HEX64 = re.compile(r"\b[0-9a-f]{64}\b")
 SHORT = re.compile(r"\b[0-9a-f]{8,63}\b")
@@ -367,9 +393,213 @@ def bound_author(sha, named, head):
         return named, None, f"GitHub API: odd answer ({type(e).__name__})"
 
 
+# ---- the auto line (merge-bot-rh merges that need no review) ----
+
+def _inline_value(s, anchors):
+    """A scalar, inline list or inline mapping, resolving anchors; None when not understood."""
+    s = s.strip()
+    if s.startswith("*"):
+        return anchors.get(s[1:])
+    m = re.match(r"^&(\S+)\s*(.*)$", s)
+    if m:
+        name, tail = m.group(1), m.group(2)
+        val = _inline_value(tail, anchors) if tail.strip() else None
+        anchors[name] = val
+        return val
+    if s.startswith("[") and s.endswith("]"):
+        inner = s[1:-1].strip()
+        if not inner:
+            return []
+        out = [_inline_value(x, anchors) for x in inner.split(",")]
+        return None if any(v is None for v in out) else out
+    if s.startswith("{") and s.endswith("}"):
+        out = {}
+        for part in s[1:-1].split(","):
+            if ":" not in part:
+                return None
+            k, v = part.split(":", 1)
+            val = _inline_value(v, anchors)
+            if val is None:
+                return None
+            out[k.strip()] = val
+        return out
+    if (s.startswith('"') and s.endswith('"')) or (s.startswith("'") and s.endswith("'")):
+        return s[1:-1]
+    return s
+
+
+_TYPE_KEYS = {"name", "paths", "review", "authors", "author_alone", "auto"}
+_REVIEW_KEYS = {"roles", "count", "one_of"}
+
+
+def parse_change_types(text):
+    """[(name, paths, auto)] in file order, or None whenever the file is not the exact shape this
+    parser knows (it fails closed: the auto line is then never accepted). A hand-rolled reader for
+    the YAML subset change-types.yaml uses, since approval-check stays stdlib only; it mirrors
+    merge_bot_rh.load_types' strictness (unknown keys refuse) so a config that grew a key forces a
+    look here instead of being silently half-read."""
+    lines = []
+    buf = buf_indent = None
+    for raw in text.splitlines():
+        stripped = raw.split("#", 1)[0].rstrip()
+        if not stripped.strip():
+            continue
+        if buf is None:
+            buf_indent = len(stripped) - len(stripped.lstrip(" "))
+            buf = stripped.strip()
+        else:
+            buf += " " + stripped.strip()  # a multi line inline list or mapping
+        if buf.count("[") + buf.count("{") == buf.count("]") + buf.count("}"):
+            lines.append((buf_indent, buf))
+            buf = None
+    anchors = {}
+
+    def block(pos, indent):
+        """(value, next_pos) for the mapping or sequence starting at lines[pos]."""
+        if pos >= len(lines):
+            return None, pos
+        ind, first = lines[pos]
+        if ind != indent:
+            return None, pos
+        if first.startswith("- "):
+            out = []
+            while pos < len(lines) and lines[pos][0] == indent and lines[pos][1].startswith("- "):
+                rest = lines[pos][1][2:]
+                pos += 1
+                if ":" not in rest:
+                    return None, pos
+                item, pos = mapping(rest, pos, indent + 2)
+                if item is None:
+                    return None, pos
+                out.append(item)
+            return out, pos
+        return mapping(first, pos, indent)
+
+    def mapping(first, pos, indent):
+        """(value, next_pos) for a mapping whose first `key: value` is first; further keys at indent."""
+        out = {}
+        line = first
+        while True:
+            key, _, rest = line.partition(":")
+            key, rest = key.strip(), rest.strip()
+            if not key:
+                return None, pos
+            if rest:
+                val = _inline_value(rest, anchors)
+                if val is None:
+                    return None, pos
+            else:
+                # a block below: deeper, or a sequence at this same indent
+                if pos < len(lines) and lines[pos][0] > indent:
+                    val, pos = block(pos, lines[pos][0])
+                elif pos < len(lines) and lines[pos][0] == indent and lines[pos][1].startswith("- "):
+                    val, pos = block(pos, indent)
+                else:
+                    val = None
+                if val is None:
+                    return None, pos
+            out[key] = val
+            if pos < len(lines) and lines[pos][0] == indent and not lines[pos][1].startswith("- "):
+                line = lines[pos][1]
+                pos += 1
+                continue
+            return out, pos
+
+    doc, end = block(0, 0)
+    if doc is None or end != len(lines) or not isinstance(doc, dict):
+        return None
+    unknown = set(doc) - {"people", "approvers", "auto", "definition_reviewers", "types"}
+    if unknown:
+        return None
+    types = []
+    for t in doc.get("types") or []:
+        if not isinstance(t, dict) or set(t) - _TYPE_KEYS:
+            return None
+        review = t.get("review") or {}
+        if not isinstance(review, dict) or set(review) - _REVIEW_KEYS:
+            return None
+        if not isinstance(t.get("name"), str) or not isinstance(t.get("paths", []), list):
+            return None
+        auto = t.get("auto") or []
+        if not isinstance(auto, list) or any(not isinstance(r, str) for r in auto):
+            return None
+        types.append({"name": t["name"], "paths": [str(p) for p in t.get("paths") or []], "auto": auto})
+    return types
+
+
+def _match(path, pattern):
+    """The same path matching merge_bot_rh.match uses, so the judge and the bot cannot disagree."""
+    if pattern.endswith("/**"):
+        return path.startswith(pattern[:-2])
+    return fnmatch.fnmatchcase(path, pattern)
+
+
+def commit_meta(sha):
+    """(author, committer, verified, None) from GitHub's public commit API, or (None, None, None, why).
+    Only a GitHub-created merge (web-flow committer, verified signature) can carry the auto line."""
+    req = urllib.request.Request(f"https://api.github.com/repos/{REVIEW_REPO}/commits/{sha}",
+                                 headers={"Accept": "application/vnd.github+json", "User-Agent": "approval-check"})
+    try:
+        with urllib.request.urlopen(req, timeout=20) as r:
+            c = json.load(r)
+        return c["author"]["login"], c["committer"]["login"], bool(c["commit"]["verification"]["verified"]), None
+    except Exception as e:  # network, HTTP error, odd JSON: all fail closed
+        return None, None, None, f"GitHub API: {type(e).__name__}"
+
+
+def check_auto_none(sha):
+    """None when merge-bot-rh's 'Reviews: none required (auto, checks passed)' body holds up for sha,
+    else why not. The line's text is never trusted: the commit must be GitHub's own merge of a pull
+    request authored by a login AUTO_LOGIN_ROLES maps, and every changed file must itself work out to
+    a change type whose auto list carries that role."""
+    if not AUTO_LOGIN_ROLES:
+        return "no AUTO_LOGIN_ROLES set, so the auto line counts nowhere"
+    author, committer, verified, why = commit_meta(sha)
+    if author is None:
+        return f"commit not readable on GitHub ({why})"
+    role = AUTO_LOGIN_ROLES.get(author.lower())
+    if role is None:
+        return f"commit author {author} is not a login AUTO_LOGIN_ROLES maps"
+    if committer != "web-flow":
+        return f"committer {committer or '?'} is not web-flow, so not a GitHub merge"
+    if not verified:
+        return "the commit's signature is not verified"
+    pulls, why = commit_pulls(sha)
+    if pulls is None:
+        return f"pull request not bound ({why})"
+    merged = [p for p in pulls if p.get("merge_commit_sha") == sha]
+    if len(merged) != 1:
+        return f"GitHub ties {len(merged)} merged pull requests to the commit"
+    pr = merged[0]
+    login = ((pr.get("user") or {}).get("login") or "").lower()
+    if login != author.lower():
+        return f"the pull request's author is {login or '?'}, not {author}"
+    head_repo = ((pr.get("head") or {}).get("repo") or {}).get("full_name")
+    if head_repo != REVIEW_REPO:
+        return f"the pull request's head repo is {head_repo or '?'} (forks never merge on auto)"
+    files = [f for f in git("diff-tree", "--no-commit-id", "--name-only", "-r", sha).splitlines() if f]
+    if not files:
+        return "no file changes"
+    cfg = soft_git("show", f"{sha}:{TYPES_PATH}")
+    if cfg is None:
+        return f"{TYPES_PATH} is not readable at the commit"
+    types = parse_change_types(cfg)
+    if types is None:
+        return f"{TYPES_PATH} is not the shape the parser knows"
+    for f in files:
+        t = next((t for t in types if any(_match(f, p) for p in t["paths"])), None)
+        if t is None:
+            return f"{f} matches no change type"
+        if role not in t["auto"]:
+            return f"{f} is type {t['name']}, not auto for {role}"
+    return None
+
+
 def self_review(sha, subject, event_id):
     """The SELF-REVIEW line when event_id, the approval commit sha lands on, is a self review, else None.
     The record is dropped only when GitHub binds the commit to a PR whose author is someone else."""
+    if not event_id:
+        return None
     if not SELF_KEYS:
         return None
     ev, _ = fetch_thread(event_id)
@@ -411,11 +641,18 @@ def check_commit(sha):
         return "EXEMPT", why, subject
     body = git("show", "-s", "--format=%B", sha)
     commit_time = int(git("show", "-s", "--format=%ct", sha).strip())
+    auto_line = any(AUTO_NONE.fullmatch(l.strip()) for l in body.splitlines())
     lines = [l for l in body.splitlines() if "approved by" in l.lower()]
     ids = sorted({i for l in lines for i in HEX64.findall(l.lower())})
     review_ids = sorted({i for l in body.splitlines() if l.lower().lstrip().startswith(TRAILER) or "approved by" in l.lower()
                          for i in HEX64.findall(l.lower())})
     if not review_ids:
+        if auto_line:
+            why = check_auto_none(sha)
+            if why is None:
+                LANDED[sha] = ""
+                return "OK", "auto (merge-bot-rh, change type auto for the role)", subject
+            return "BAD", f"auto line not accepted: {why}", subject
         if any(SHORT.search(l.lower()) for l in lines):
             return "MISSING", "only short event ids; write the full 64 hex id", subject
         return "MISSING", "no 'Approved by ... <event id>' line and no review line", subject
@@ -433,6 +670,12 @@ def check_commit(sha):
             LANDED[sha] = i
             return "OK", f"review {i[:8]}", subject
         reasons.append(f"review {i[:8]}: {why}")
+    if auto_line:
+        why = check_auto_none(sha)
+        if why is None:
+            LANDED[sha] = ""
+            return "OK", "auto (merge-bot-rh, change type auto for the role)", subject
+        reasons.append(f"auto: {why}")
     return "BAD", "; ".join(reasons), subject
 
 
@@ -464,7 +707,7 @@ def main(argv):
         status, why, subject = check_commit(sha)
         failed += status in ("MISSING", "BAD")
         print(f"{status:7} {sha[:7]} {subject[:60]} ({why})")
-        line = (self_review(sha, subject, LANDED[sha]) if status == "OK"
+        line = (self_review(sha, subject, LANDED.get(sha, "")) if status == "OK"
                 else exempt_self_reviews(sha, subject) if status == "EXEMPT" else None)
         if line:
             selfs += 1
