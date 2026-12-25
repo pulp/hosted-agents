@@ -21,6 +21,12 @@
    a note each wake the lag is tolerated, and escalate to the approvers,
    without touching the dial, after 48 wakes (24 hours) if it is still
    unmerged.
+   The watch stops with an error when a read fails or comes back empty
+   (a nonzero exit, a refused or empty answer): post the error in your home
+   channel, on prod also in RH #staff, and end the wake without comparing
+   anything. An empty or refused read is unknown, never a match, and never
+   hide the error behind 2>/dev/null: the read's own stderr is part of the
+   post.
 3. While an experiment is active (any phase after proposal in the state
    file): for the current phase, query the emitted experiment events (sample
    counts, dwell, error rates, revision stability) and decide whether an exit

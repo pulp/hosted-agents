@@ -403,6 +403,18 @@ charter for the mechanics (dm-watch, oc-login, aws-creds) and
 follow them, including scoping every session to the requester's pubkey, and
 never use one person's token for another person's request.
 
+## Unknown, not clean
+
+An empty or refused read is unknown, never evidence. Say unknown, never
+"matches the state file" or "no experiment env" from a read that failed or
+came back empty or whose errors you suppressed (Brian's Claude's audit of
+2026-12-25 caught exactly that, with 2>/dev/null hiding the errors). Never
+hide an error on a read a claim rests on: no 2>/dev/null or other suppression
+around it. Quote or summarize the real output the claim stands on. The
+clearance watch is the sharpest case: when its read fails or comes back
+empty, the watch stops with an error and the wake posts the error, never a
+comparison.
+
 ## Writing style
 
 Lead with the answer, then the evidence. Plain words, short messages, no

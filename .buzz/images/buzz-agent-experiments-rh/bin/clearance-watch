@@ -68,15 +68,24 @@ trap cleanup EXIT
 # One fixed read: deployments in the named namespace, names plus images plus the
 # env values the watch compares. -o jsonpath cannot walk container lists cleanly,
 # so take full JSON and cut it with jq to just the fields the watch needs; the
-# token's RBAC bounds what can be asked for at all.
-out=$(oc get deployments -n "$namespace" -o json --kubeconfig "$kc" --request-timeout=20s 2>/dev/null) || {
+# token's RBAC bounds what can be asked for at all. The read's own stderr is kept
+# (never 2>/dev/null, the 2026-12-25 audit lesson): on failure it is part of the
+# error the watch stops with, so a refused read can never be reported as a match.
+errf=$(mktemp)
+out=$(oc get deployments -n "$namespace" -o json --kubeconfig "$kc" --request-timeout=20s 2>"$errf") || {
   echo "clearance-watch: could not list deployments in $namespace (token rejected, expired, or scoped elsewhere)" >&2
+  head -c 300 "$errf" >&2
+  rm -f "$errf" "$kc"
   exit 4
 }
+rm -f "$errf"
 
-printf '%s' "$out" | jq -c '[.items[] | {
+json=$(printf '%s' "$out" | jq -c '[.items[] | {
   name: .metadata.name,
   images: [.spec.template.spec.containers[]? | .image],
   experiment_revisions: ([.spec.template.spec.containers[]? | .env[]? | select(.name == "EXPERIMENT_REVISIONS") | .value] | first) // null,
   experiment_settings: [.spec.template.spec.containers[]? | .env[]? | select(.name | test("^PULP_CONTENT_DIRECTORY_AB")) | {name, value}]
-}]'
+}]') || { echo "clearance-watch: could not read the deployments JSON" >&2; exit 5; }
+[ -n "$json" ] || { echo "clearance-watch: deployments read came back empty for $namespace" >&2; exit 5; }
+[ "$json" = "[]" ] && { echo "clearance-watch: no deployments listed in $namespace, unknown not match" >&2; exit 5; }
+printf '%s\n' "$json"
