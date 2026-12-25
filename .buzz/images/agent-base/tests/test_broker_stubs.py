@@ -1250,6 +1250,12 @@ MANIFEST_ROUTES = [
     [r"^gh api repos/[^/]+/[^/]+/pulls/(\d+)", "pr_{0}.json"],
     [r"^gh api repos/[^/]+/[^/]+/issues/(\d+)$", "issue_{0}.json"],
     [r"^gh api repos/[^/]+/[^/]+/actions/workflows/release\.yml/runs", "release_runs.json"],
+    [r"^gh api repos/[^/]+/[^/]+/actions/workflows/release-tag\.yml/runs", "release_tag_runs.json"],
+    [r"^gh api repos/[^/]+/[^/]+/releases", "releases.json"],
+    # The wake source resolves a release tag to its commit (target_commitish
+    # is only the text "main"), then reads the statuses on that commit.
+    [r"^gh api repos/[^/]+/[^/]+/commits/(v[0-9][0-9a-z.\-+]*)$", "commit_{0}.json"],
+    [r"^gh api repos/[^/]+/[^/]+/commits/([0-9a-f]+)/statuses", "statuses_{0}.json"],
     [r"^gh api search/issues\?q=.*is:pr", "prs_search.json"],
     [r"^gh api search/issues", "goals_search.json"],
     [r"^gh issue comment\s", "none.json", {"record": "comment_log"}],
@@ -1403,6 +1409,19 @@ class AlcoveGateRunTest(unittest.TestCase):
         self.src.write("pr_2_review_comments.json", [])
         self.src.write("release_runs.json", {"workflow_runs": [
             {"id": 11, "status": "completed", "conclusion": "success", "head_sha": "b" * 40}]})
+        # The release-tag run source (v0.1.8): starts out successful.
+        self.src.write("release_tag_runs.json", {"workflow_runs": [
+            {"id": 12, "status": "completed", "conclusion": "success", "head_sha": "c" * 40}]})
+        # The promoter wake source (v0.1.8): two releases, each tag resolved
+        # to its own commit, no wake statuses yet.
+        self.src.write("releases.json", [
+            {"tag_name": "v0.63.11", "published_at": iso},
+            {"tag_name": "v0.63.10",
+             "published_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(self.T0 - 7200))}])
+        self.src.write("commit_v0.63.11.json", {"sha": "d" * 40})
+        self.src.write("commit_v0.63.10.json", {"sha": "e" * 40})
+        self.src.write("statuses_" + "d" * 40 + ".json", [])
+        self.src.write("statuses_" + "e" * 40 + ".json", [])
         self.src.write("mr_31.json", {"state": "opened", "updated_at": iso, "detailed_merge_status": "can_be_merged"})
         # The bot's own note never wakes the agent; only other people's do.
         self.src.write("mr_31_notes.json", [
@@ -1477,6 +1496,30 @@ class AlcoveGateRunTest(unittest.TestCase):
         self.src.write("release_runs.json", {"workflow_runs": [
             {"id": 12, "status": "completed", "conclusion": "success", "head_sha": "c" * 40}]})
         one_line("Release run changed")
+        # Release tag run (v0.1.8): completes without success.
+        self.src.write("release_tag_runs.json", {"workflow_runs": [
+            {"id": 13, "status": "completed", "conclusion": "failure", "head_sha": "f" * 40}]})
+        one_line("Release tag run on main did not succeed")
+        # Promoter wake (v0.1.8): a new status id on the newest release's
+        # commit prints one line; the v0.63.11 stop of 2026-12-25 is the
+        # fixture shape.
+        created = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(self.t - 60))
+        self.src.write("statuses_" + "d" * 40 + ".json", [
+            {"id": 62562406648, "context": "alcove-promoter/wake", "state": "failure",
+             "description": "PROMOTER stopped: suite_failed", "created_at": created,
+             "creator": {"login": "hosted-pulp-bot"}}])
+        one_line("Promoter wake on v0.63.11")
+        # ...but a status by another creator, or in another context, never
+        # wakes the agent, even though both are new status ids.
+        self.src.write("statuses_" + "d" * 40 + ".json", [
+            {"id": 700, "context": "alcove-promoter/wake", "state": "failure",
+             "description": "not the promoter", "created_at": created,
+             "creator": {"login": "stranger"}},
+            {"id": 701, "context": "alcove-line", "state": "failure",
+             "description": "open", "created_at": created,
+             "creator": {"login": "hosted-pulp-bot"}}])
+        self.step()
+        self.assertEqual(self.run_gate(), [], "a status by anyone else, or another context, never wakes the agent")
         # Promotion MR changes.
         self.src.write("mr_31.json", {"state": "merged", "updated_at": iso,
                                       "detailed_merge_status": "merged"})
@@ -1533,6 +1576,37 @@ class AlcoveGateRunTest(unittest.TestCase):
         lines = self.run_gate()
         self.assertEqual(len(lines), 1, lines)
         self.assertTrue(lines[0].startswith("Pull request #2 changed"), lines)
+
+    def test_first_look_prints_a_fresh_stop_during_a_roll(self):
+        # The drill case (2026-12-25): the gate rolls mid-stop, so its state
+        # has no wakes yet, and the newest release carries a failure wake
+        # younger than a day. The first look prints it, so the stop is not
+        # lost; a steady look after that is quiet.
+        created = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(self.t - 600))
+        self.src.write("statuses_" + "d" * 40 + ".json", [
+            {"id": 62562406648, "context": "alcove-promoter/wake", "state": "failure",
+             "description": "PROMOTER stopped: suite_failed", "created_at": created,
+             "creator": {"login": "hosted-pulp-bot"}}])
+        self.assertEqual(self.run_gate(),
+                         ["Promoter wake on v0.63.11: failure, PROMOTER stopped: suite_failed"])
+        self.step()
+        self.assertEqual(self.run_gate(), [])
+
+    def test_first_look_records_an_old_or_non_newest_stop(self):
+        # The refused cases: a failure wake older than a day, even on the
+        # newest release, and a fresh failure wake on an older release, are
+        # recorded on the first look and print nothing.
+        fresh = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(self.t - 600))
+        old = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(self.t - 3 * 86400))
+        self.src.write("statuses_" + "d" * 40 + ".json", [
+            {"id": 1, "context": "alcove-promoter/wake", "state": "failure",
+             "description": "old stop", "created_at": old,
+             "creator": {"login": "hosted-pulp-bot"}}])
+        self.src.write("statuses_" + "e" * 40 + ".json", [
+            {"id": 2, "context": "alcove-promoter/wake", "state": "failure",
+             "description": "fresh stop on an older release", "created_at": fresh,
+             "creator": {"login": "hosted-pulp-bot"}}])
+        self.assertEqual(self.run_gate(), [])
 
     def test_stall_wakes_only_on_a_verified_yes(self):
         # The record sits past the first 100 comments, the linked comment is

@@ -371,20 +371,22 @@ def diff_wakes(old, wakes, now, brief):
     """Fingerprint the promoter's wake statuses by id (a status is immutable,
     so a new id is the only change there is). Tags that share a commit share
     statuses, so the dict dedupes by id: one new status id, one line. The
+    keys are strings because the state file is json: a round trip through it
+    turns int keys into strings, and the id check below must survive it. The
     first look only records, with one exception: a failure wake on the
     newest release younger than a day is printed at once, so a stop during a
     roll is not lost."""
     seen = {}
     for w in wakes:  # newest release first, so its tag wins the dedupe
-        seen.setdefault(w["id"], w)
+        seen.setdefault(str(w["id"]), w)
     if old is None:
         for w in seen.values():
             if (w["newest"] and w["state"] == "failure"
                     and 0 < now - _iso(w["created"]) < WAKE_FIRST_LOOK_S):
                 brief.append(wake_brief_line(w))
     else:
-        for w in seen.values():
-            if w["id"] not in old:
+        for wid, w in seen.items():
+            if wid not in old:
                 brief.append(wake_brief_line(w))
     return seen
 
@@ -718,7 +720,7 @@ def self_test():
                                  created="2026-12-23T00:00:00Z")], "v0.63.11", True)
     diff_wakes(None, old_stop, now_drill, brief)
     check("first look silent for a day-old stop", brief, [])
-    seen = {w["id"]: w for w in got}
+    seen = {str(w["id"]): w for w in got}
     brief = []
     diff_wakes(seen, got, now_drill, brief)
     check("second look silent when no new status id", brief, [])
@@ -735,6 +737,12 @@ def self_test():
     diff_wakes({}, shared, now_drill, brief)
     check("shared status id prints once", brief,
           ["Promoter wake on v0.63.11: failure, PROMOTER stopped: suite_failed"])
+    # The state file is json: a round trip through it turns int keys into
+    # strings, and a wake already seen must stay quiet after one.
+    import json as _json
+    brief = []
+    diff_wakes(_json.loads(_json.dumps(seen)), got, now_drill, brief)
+    check("a wake already seen stays quiet after a json round trip", brief, [])
 
     # The releases API does not order by date; the sort is the gate's own.
     rs = [{"tag_name": "v0.39.2", "published_at": "2026-04-27T17:15:15Z"},
