@@ -46,12 +46,16 @@ For each commit in the range (merges skipped):
           whose author is a login AUTO_LOGIN_ROLES maps to a role, bound to
           exactly one pull request merged as that commit from this same
           repository, and the commit's changed files must each work out to
-          a change type in .buzz/config/merge-bot/change-types.yaml (read
-          at the commit itself, first match wins, the same path matching
-          merge-bot-rh uses) whose auto list carries that role. Anything
-          else, including a deploy or trust path, is BAD with the reason,
-          so a hand-written "none required" line on a commit that needed a
-          review is still caught.
+          a change type in .buzz/config/merge-bot/change-types.yaml whose
+          auto list carries that role. The rules are read at the commit's
+          first parent, what main held when merge-bot-rh decided, never at
+          the commit itself, so a commit cannot approve itself by editing
+          the rules it is judged by. Anything else, including a deploy or
+          trust path, is BAD with the reason, so a hand-written "none
+          required" line on a commit that needed a review is still caught.
+  UNKNOWN an auto line whose local checks passed but a GitHub read failed
+          (rate limit, network); the reason is printed. Unknown, not clean,
+          and it counts as failed.
   BAD     every named id failed one of the checks above; the reason is printed.
 
   SELF-REVIEW  a record, not a finding: printed after an OK line when the event
@@ -71,7 +75,8 @@ For each commit in the range (merges skipped):
           is printed with the reason and "listed fail closed".
 
 MODE=warn always exits 0 (the first week). MODE=block exits 1 on any
-MISSING or BAD. Exit 2 means the check itself could not run (relay, git).
+MISSING, BAD or UNKNOWN. Exit 2 means the check itself could not run
+(relay, git).
 
 Usage: approval-check <base> <head>      commits in base..head
        approval-check --since <date>     commits on HEAD since a date (Auditor)
@@ -549,49 +554,62 @@ def commit_meta(sha):
 
 def check_auto_none(sha):
     """None when merge-bot-rh's 'Reviews: none required (auto, checks passed)' body holds up for sha,
-    else why not. The line's text is never trusted: the commit must be GitHub's own merge of a pull
-    request authored by a login AUTO_LOGIN_ROLES maps, and every changed file must itself work out to
-    a change type whose auto list carries that role."""
+    else ("bad", why) or ("unknown", why). The line's text is never trusted: the commit must be
+    GitHub's own merge of a pull request authored by a login AUTO_LOGIN_ROLES maps, and every changed
+    file must itself work out to a change type whose auto list carries that role. The rules are read
+    at the first parent, never at the commit itself, so a commit cannot approve itself by editing
+    them. The local checks run first (GitHub allows 60 unauthenticated calls an hour and each commit
+    costs two), and a GitHub read that fails is "unknown", never clean."""
     if not AUTO_LOGIN_ROLES:
-        return "no AUTO_LOGIN_ROLES set, so the auto line counts nowhere"
-    author, committer, verified, why = commit_meta(sha)
-    if author is None:
-        return f"commit not readable on GitHub ({why})"
-    role = AUTO_LOGIN_ROLES.get(author.lower())
-    if role is None:
-        return f"commit author {author} is not a login AUTO_LOGIN_ROLES maps"
-    if committer != "web-flow":
-        return f"committer {committer or '?'} is not web-flow, so not a GitHub merge"
-    if not verified:
-        return "the commit's signature is not verified"
-    pulls, why = commit_pulls(sha)
-    if pulls is None:
-        return f"pull request not bound ({why})"
-    merged = [p for p in pulls if p.get("merge_commit_sha") == sha]
-    if len(merged) != 1:
-        return f"GitHub ties {len(merged)} merged pull requests to the commit"
-    pr = merged[0]
-    login = ((pr.get("user") or {}).get("login") or "").lower()
-    if login != author.lower():
-        return f"the pull request's author is {login or '?'}, not {author}"
-    head_repo = ((pr.get("head") or {}).get("repo") or {}).get("full_name")
-    if head_repo != REVIEW_REPO:
-        return f"the pull request's head repo is {head_repo or '?'} (forks never merge on auto)"
+        return "bad", "no AUTO_LOGIN_ROLES set, so the auto line counts nowhere"
+    parents = git("show", "-s", "--format=%P", sha).split()
+    if not parents:
+        return "bad", "the commit has no parent, so the rules that held when the bot decided are not readable"
     files = [f for f in git("diff-tree", "--no-commit-id", "--name-only", "-r", sha).splitlines() if f]
     if not files:
-        return "no file changes"
-    cfg = soft_git("show", f"{sha}:{TYPES_PATH}")
+        return "bad", "no file changes"
+    cfg = soft_git("show", f"{parents[0]}:{TYPES_PATH}")
     if cfg is None:
-        return f"{TYPES_PATH} is not readable at the commit"
+        return "bad", f"{TYPES_PATH} is not readable at the commit's parent (what main held when the bot decided)"
     types = parse_change_types(cfg)
     if types is None:
-        return f"{TYPES_PATH} is not the shape the parser knows"
+        return "bad", f"{TYPES_PATH} is not the shape the parser knows"
     for f in files:
         t = next((t for t in types if any(_match(f, p) for p in t["paths"])), None)
         if t is None:
-            return f"{f} matches no change type"
+            return "bad", f"{f} matches no change type"
+        if not t["auto"]:
+            # no role at all could auto merge this type, so it is refused without a GitHub call
+            return "bad", f"{f} is type {t['name']}, which has no auto list"
+    author, committer, verified, why = commit_meta(sha)
+    if author is None:
+        return "unknown", f"commit not readable on GitHub ({why})"
+    role = AUTO_LOGIN_ROLES.get(author.lower())
+    if role is None:
+        return "bad", f"commit author {author} is not a login AUTO_LOGIN_ROLES maps"
+    if committer != "web-flow":
+        return "bad", f"committer {committer or '?'} is not web-flow, so not a GitHub merge"
+    if not verified:
+        return "bad", "the commit's signature is not verified"
+    for f in files:
+        t = next((t for t in types if any(_match(f, p) for p in t["paths"])), None)
+        if t is None:
+            return "bad", f"{f} matches no change type"
         if role not in t["auto"]:
-            return f"{f} is type {t['name']}, not auto for {role}"
+            return "bad", f"{f} is type {t['name']}, not auto for {role}"
+    pulls, why = commit_pulls(sha)
+    if pulls is None:
+        return "unknown", f"pull request not bound ({why})"
+    merged = [p for p in pulls if p.get("merge_commit_sha") == sha]
+    if len(merged) != 1:
+        return "bad", f"GitHub ties {len(merged)} merged pull requests to the commit"
+    pr = merged[0]
+    login = ((pr.get("user") or {}).get("login") or "").lower()
+    if login != author.lower():
+        return "bad", f"the pull request's author is {login or '?'}, not {author}"
+    head_repo = ((pr.get("head") or {}).get("repo") or {}).get("full_name")
+    if head_repo != REVIEW_REPO:
+        return "bad", f"the pull request's head repo is {head_repo or '?'} (forks never merge on auto)"
     return None
 
 
@@ -648,11 +666,12 @@ def check_commit(sha):
                          for i in HEX64.findall(l.lower())})
     if not review_ids:
         if auto_line:
-            why = check_auto_none(sha)
-            if why is None:
+            res = check_auto_none(sha)
+            if res is None:
                 LANDED[sha] = ""
                 return "OK", "auto (merge-bot-rh, change type auto for the role)", subject
-            return "BAD", f"auto line not accepted: {why}", subject
+            kind, why = res
+            return "UNKNOWN" if kind == "unknown" else "BAD", f"auto line not accepted: {why}", subject
         if any(SHORT.search(l.lower()) for l in lines):
             return "MISSING", "only short event ids; write the full 64 hex id", subject
         return "MISSING", "no 'Approved by ... <event id>' line and no review line", subject
@@ -671,11 +690,12 @@ def check_commit(sha):
             return "OK", f"review {i[:8]}", subject
         reasons.append(f"review {i[:8]}: {why}")
     if auto_line:
-        why = check_auto_none(sha)
-        if why is None:
+        res = check_auto_none(sha)
+        if res is None:
             LANDED[sha] = ""
             return "OK", "auto (merge-bot-rh, change type auto for the role)", subject
-        reasons.append(f"auto: {why}")
+        kind, why = res
+        return "UNKNOWN" if kind == "unknown" else "BAD", "; ".join(reasons) + f"; auto: {why}", subject
     return "BAD", "; ".join(reasons), subject
 
 
@@ -705,7 +725,7 @@ def main(argv):
     failed = selfs = 0
     for sha in shas:
         status, why, subject = check_commit(sha)
-        failed += status in ("MISSING", "BAD")
+        failed += status in ("MISSING", "BAD", "UNKNOWN")
         print(f"{status:7} {sha[:7]} {subject[:60]} ({why})")
         line = (self_review(sha, subject, LANDED.get(sha, "")) if status == "OK"
                 else exempt_self_reviews(sha, subject) if status == "EXEMPT" else None)

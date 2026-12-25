@@ -43,7 +43,7 @@ if [ "$rc" -ne 0 ]; then
   echo "CHECK FAILED (hosted-agents): ${out:0:300}"
   exit 1
 fi
-flags=$(printf '%s\n' "$out" | grep -E '^(MISSING|BAD) ')
+flags=$(printf '%s\n' "$out" | grep -E '^(MISSING|BAD|UNKNOWN) ')
 if [ -n "$flags" ]; then printf '%s\n' "$flags"; else echo none; fi
 selfs=$(printf '%s\n' "$out" | grep -E '^SELF-REVIEW ')
 echo "Self reviewed landings:"

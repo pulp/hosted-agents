@@ -509,7 +509,44 @@ class AutoNone(Repo):
         self.stub(ac)
         status, why, _ = ac.check_commit(sha)
         self.assertEqual(status, "BAD")
-        self.assertIn("deploy/buzz-agents/pulpbot-deployment.yaml is type deploy, not auto for cos-rh", why)
+        self.assertIn("deploy/buzz-agents/pulpbot-deployment.yaml is type deploy, which has no auto list", why)
+
+    def test_a_commit_cannot_approve_itself_by_editing_the_rules(self):
+        """The rules are read at the parent (what main held when the bot decided), so a commit that
+        adds an auto list to the enforcement and deploy types and changes a deploy file in the same
+        commit is refused: judging a commit by rules it carries itself is the hole this closes."""
+        ac = load()
+        git(self.r, "checkout", "-q", "-b", "pr")
+        cfg = self.r / ".buzz/config/merge-bot/change-types.yaml"
+        text = CONFIG.read_text()
+        for old, new in (
+            ("- name: enforcement\n", "- name: enforcement\n  auto: *auto\n"),
+            ("- name: deploy\n  paths: [deploy/buzz-agents/**, deploy/buzz-agents*]\n  review: {roles: *approvers}",
+             "- name: deploy\n  paths: [deploy/**, deploy/buzz-agents*]\n  auto: *auto\n  review: {roles: *approvers}"),
+        ):
+            self.assertIn(old, text)
+            text = text.replace(old, new)
+        cfg.write_text(text)
+        p = self.r / "deploy/buzz-agents/pulpbot-deployment.yaml"
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text("changed\n")
+        git(self.r, "add", ".")
+        git(self.r, "commit", "-q", "-m", "self approving deploy change")
+        head = git(self.r, "rev-parse", "HEAD")
+        git(self.r, "checkout", "-q", "main")
+        sha = self.squash(head, BOT_BODY)
+        self.stub(ac)
+        status, why, _ = ac.check_commit(sha)
+        self.assertEqual(status, "BAD")
+        self.assertIn("which has no auto list", why)  # the parent's rules: enforcement, deploy
+
+    def test_a_commit_with_no_parent_cannot_use_the_auto_line(self):
+        ac = load()
+        sha = git(self.r, "rev-list", "--max-parents=0", "HEAD")
+        self.stub(ac)
+        kind, why = ac.check_auto_none(sha)
+        self.assertEqual(kind, "bad")
+        self.assertIn("no parent", why)
 
     def test_a_direct_push_with_the_line_is_bad(self):
         ac = load()
@@ -543,17 +580,29 @@ class AutoNone(Repo):
         self.assertEqual(status, "BAD")
         self.assertIn("forks never merge on auto", why)
 
-    def test_an_unreadable_github_is_bad_not_ok(self):
+    def test_an_unreadable_github_is_unknown_not_clean(self):
         ac = load()
         sha = self.bot_squash(".buzz/staff/promises.md")
         self.stub(ac, fail_meta="GitHub API: HTTPError")
         status, why, _ = ac.check_commit(sha)
-        self.assertEqual(status, "BAD")
+        self.assertEqual(status, "UNKNOWN")
         self.assertIn("commit not readable on GitHub", why)
         self.stub(ac, fail_pulls="GitHub API: HTTPError")
         status, why, _ = ac.check_commit(sha)
-        self.assertEqual(status, "BAD")
+        self.assertEqual(status, "UNKNOWN")
         self.assertIn("pull request not bound", why)
+
+    def test_a_local_refusal_spends_no_github_calls(self):
+        """The local checks run first: a commit refused locally never pays for an API call
+        (60 unauthenticated calls an hour is the whole budget)."""
+        ac = load()
+        sha = self.bot_squash("deploy/buzz-agents/pulpbot-deployment.yaml")
+        calls = []
+        ac.commit_meta = lambda s: calls.append("meta") or ("hosted-pulp-bot", "web-flow", True, None)
+        ac.commit_pulls = lambda s: calls.append("pulls") or ([], None)
+        status, why, _ = ac.check_commit(sha)
+        self.assertEqual(status, "BAD")
+        self.assertEqual(calls, [])
 
     def test_without_auto_login_roles_the_line_counts_nowhere(self):
         ac = load(auto_roles="")
@@ -563,7 +612,9 @@ class AutoNone(Repo):
         self.assertEqual(status, "BAD")
         self.assertIn("counts nowhere", why)
 
-    def test_a_hand_written_line_on_a_commit_with_no_change_types_file_is_bad(self):
+    def test_a_commit_deleting_the_rules_alongside_an_auto_change_is_bad(self):
+        """Deleting change-types.yaml (or editing it) in the same commit is refused by the
+        parent's rules: the config file itself is enforcement, which has no auto list."""
         ac = load()
         sha = self.bot_squash(".buzz/staff/promises.md")
         git(self.r, "checkout", "-q", "-b", "pr2")
@@ -575,7 +626,7 @@ class AutoNone(Repo):
         self.stub(ac)
         status, why, _ = ac.check_commit(sha)
         self.assertEqual(status, "BAD")
-        self.assertIn("not readable at the commit", why)
+        self.assertIn("is type enforcement, which has no auto list", why)
 
     def test_a_file_matching_no_type_is_bad(self):
         ac = load()
