@@ -35,7 +35,8 @@ types:
           .github/workflows/test-buzz-agent-base.yml, .github/workflows/test-broker-stubs.yml,
           .github/workflows/build-buzz-*.yml,
           tools/experiments/**, .github/workflows/validate-experiments-state.yml,
-          tools/agents/**]
+          .github/workflows/check-session-secrets.yml, .github/workflows/check-agent-revisions.yml,
+          tools/agents/**, tools/check_*]
   authors: [cos-rh]
   review: {roles: *people}
 # Trust and credentials: who an agent answers to, its keys and owner tags.

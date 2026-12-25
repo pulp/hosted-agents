@@ -180,7 +180,8 @@ class Decide(unittest.TestCase):
         self.assertIn("needs a review line", d["why"][0])
 
     def test_only_cos_rh_authors_enforcement_and_only_people_approve_it(self):
-        for path in (".buzz/config/org-chart.yaml", ".buzz/config/merge-bot/change-types.yaml",
+        for path in ("tools/check_agent_revisions.py",
+                     ".buzz/config/org-chart.yaml", ".buzz/config/merge-bot/change-types.yaml",
                      ".buzz/images/merge-bot-rh/merge_bot_rh.py", ".github/workflows/build-buzz-merge-bot-rh.yml",
                      ".github/workflows/test-buzz-merge-bot-rh.yml",
                      "deploy/buzz-agents/merge-bot-rh-deployment.yaml", ".buzz/agents/auditor-rh/charter.md",
@@ -194,6 +195,15 @@ class Decide(unittest.TestCase):
         self.assertFalse(merges(pr(author="bmbouter"), fs, "ddebrito"))  # brians-claude no longer authors it
         d = decide(pr(author="bmbouter"), fs, [review("brian")])
         self.assertIn("only cos-rh may author", d["why"][0])
+
+    def test_the_revision_checker_script_is_enforcement(self):
+        # staff a19b9d51, event 6bd53d15 (Brian's Claude, 2026-12-25): the script the
+        # check-agent-revisions.yml workflow runs sits outside tools/agents/, so it
+        # matched no type and the bot would have skipped a pull request changing it.
+        fs = files("tools/check_agent_revisions.py")
+        self.assertEqual(m.type_of("tools/check_agent_revisions.py", TYPES)["name"], "enforcement")
+        self.assertFalse(merges(pr(), fs))
+        self.assertTrue(merges(pr(), fs, "brian"))
 
     def test_every_type_must_be_satisfied(self):
         fs = files(".buzz/agents/pulpbot/charter.md", ".buzz/images/buzz-agent-pulpbot/Containerfile")

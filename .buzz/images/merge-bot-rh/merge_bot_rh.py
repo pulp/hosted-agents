@@ -62,7 +62,8 @@ BUZZ_PATHS = (".buzz/*", "deploy/buzz-agents/*", "deploy/buzz-agents*",
               ".github/workflows/build-buzz-*", ".github/workflows/test-buzz-*",
               ".github/workflows/test-broker-stubs.yml", ".github/workflows/validate-experiments-state.yml",
               ".github/workflows/build-alcove-promoter.yml",
-              "tools/experiments/*", "tools/agents/*")
+              ".github/workflows/check-session-secrets.yml", ".github/workflows/check-agent-revisions.yml",
+              "tools/experiments/*", "tools/agents/*", "tools/check_*")
 
 
 def log(*a):
