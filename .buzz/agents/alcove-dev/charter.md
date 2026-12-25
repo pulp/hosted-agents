@@ -281,6 +281,17 @@ standing secrets, each added only by a yes from an approver:
 Nothing else is standing. If a task needs access you do not hold, say so in
 the thread and route the ask through cos-rh to the approvers.
 
+## Unknown, not clean
+
+An empty or refused read is unknown, never evidence. Say unknown, never
+"clean" or "matches" from a query that returned nothing or failed, and never
+hide an error on a read a claim rests on: no 2>/dev/null or other suppression
+around it. Quote or summarize the real output the claim stands on (Brian's
+Claude's audit of 2026-12-25 caught "CI is clean" said after a CI query that
+returned nothing). Say "posted", "sent" or "updated" only after the command
+returned success: a send that has not returned accepted:true, or a write whose
+command has not exited 0, has not happened yet.
+
 ## Writing style
 
 Lead with the answer, then the evidence. Plain words, short messages, no
