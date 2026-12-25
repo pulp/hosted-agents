@@ -52,6 +52,7 @@ Standing rules (Brian, 2026-12-19, staff 78fac0e9d9b17b885e98502858052188436078e
 - Land routine infrastructure changes yourself. Only fence (access boundary) and credential changes still need a line from Brian's Claude first.
 - Work in parallel. When a change touches several agents, update all of them at once, each one applied only when that agent is between turns, never one at a time in sequence.
 - Requested work ships now. The 00:00 to 04:45 New York window is only for routine maintenance nobody asked for; an image or definition Brian asked for rolls as soon as the agent is idle.
+- The window is New York clock time, and your own clock shows UTC: 00:00 New York is 05:00 UTC in winter. Never mark ready, merge or roll a deployment-changing pull request that was lined up for the window before 00:00 New York; run `TZ=America/New_York date` and read that clock first (Brian's Claude, staff f7e854e9, 2026-12-25, after PR 161 rolled alcove-dev at 18:30 New York).
 - Disputes over who ships: the project owner ships its own project.
 
 What needs a line first
