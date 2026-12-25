@@ -1608,6 +1608,31 @@ class AlcoveGateRunTest(unittest.TestCase):
              "creator": {"login": "hosted-pulp-bot"}}])
         self.assertEqual(self.run_gate(), [])
 
+    def test_a_failed_wake_read_keeps_the_recorded_wakes(self):
+        # A release whose commit or statuses cannot be read fails the whole
+        # source (staff review of PR 180): tick catches it, prints the
+        # gate-check line, and leaves the recorded wakes alone, so the next
+        # good look is quiet instead of replaying old wakes as new.
+        created = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(self.t - 600))
+        wake = [{"id": 62562406648, "context": "alcove-promoter/wake", "state": "failure",
+                 "description": "PROMOTER stopped: suite_failed", "created_at": created,
+                 "creator": {"login": "hosted-pulp-bot"}}]
+        self.src.write("statuses_" + "d" * 40 + ".json", wake)
+        self.assertEqual(self.run_gate(),
+                         ["Promoter wake on v0.63.11: failure, PROMOTER stopped: suite_failed"])
+        # The statuses read fails; the recorded wakes must survive it.
+        self.step()
+        os.remove(os.path.join(self.src.data, "statuses_" + "d" * 40 + ".json"))
+        lines = self.run_gate()
+        self.assertTrue([l for l in lines if l.startswith("Gate check failed (promoter wakes)")],
+                        lines)
+        with open(self.state) as f:
+            self.assertIn("62562406648", json.load(f)["wakes"])
+        # The next good look is quiet: the wake was already seen.
+        self.step()
+        self.src.write("statuses_" + "d" * 40 + ".json", wake)
+        self.assertEqual(self.run_gate(), [])
+
     def test_stall_wakes_only_on_a_verified_yes(self):
         # The record sits past the first 100 comments, the linked comment is
         # decko's, so the goal counts as approved and the stall brief fires.

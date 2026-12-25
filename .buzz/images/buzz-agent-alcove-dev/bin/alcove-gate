@@ -346,19 +346,19 @@ def promoter_wakes():
     """Wake statuses for the newest few releases. target_commitish is only
     the text "main" on every release, so each tag is resolved to its commit
     (repos/{REPO}/commits/{tag} follows an annotated tag to its commit) and
-    the statuses are read on that commit. A tag that cannot be resolved is
-    skipped, not fatal: the other releases still count."""
+    the statuses are read on that commit. A failed read propagates to tick's
+    handler on purpose: skipping the release here would hide the newest
+    release's stop for as long as the read fails, and would drop its ids
+    from the recorded state so old wakes print as new when the read works
+    again (staff review of PR 180)."""
     releases = sort_releases(gh_paged(f"repos/{REPO}/releases"))[:WAKE_RELEASES]
     out = []
     for i, r in enumerate(releases):
         tag = r.get("tag_name") or ""
         if not tag:
             continue
-        try:
-            sha_ = gh(f"repos/{REPO}/commits/{tag}")["sha"]
-            statuses = gh(f"repos/{REPO}/commits/{sha_}/statuses?per_page={PER_PAGE}")
-        except RuntimeError:
-            continue
+        sha_ = gh(f"repos/{REPO}/commits/{tag}")["sha"]
+        statuses = gh(f"repos/{REPO}/commits/{sha_}/statuses?per_page={PER_PAGE}")
         out.extend(wake_statuses(statuses, tag, i == 0))
     return out
 
