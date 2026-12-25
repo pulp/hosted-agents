@@ -548,8 +548,14 @@ def merge(pr, d):
 
 def checks_state(sha):
     """("pass"|"pending"|"fail", names) for the head sha's check runs: every merge waits for a pass (staff f7e854e9).
-    A head sha no workflow ran on has no check runs, which passes: the tests that exist are the gate that exists."""
-    runs = (github("GET", f"/repos/{REPO}/commits/{sha}/check-runs") or {}).get("check_runs") or []
+    A head sha no workflow ran on has no check runs, which passes: the tests that exist are the gate that exists.
+    One page of 100 is read; more check runs than that is waited for as pending, so an unread run can never hide a
+    pending or failing check behind a passing one."""
+    got = github("GET", f"/repos/{REPO}/commits/{sha}/check-runs?per_page=100") or {}
+    runs = got.get("check_runs") or []
+    total = got.get("total_count")
+    if total is not None and int(total) > len(runs):
+        return "pending", f"{total} check runs, {len(runs)} read"
     names = ", ".join(str(r.get("name") or "?") for r in runs)
     pending = [r for r in runs if r.get("status") != "completed" or r.get("conclusion") is None]
     if pending:
