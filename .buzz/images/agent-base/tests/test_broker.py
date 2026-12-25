@@ -165,7 +165,8 @@ class ExecTest(unittest.TestCase):
         finally:
             proc.stdin.close()
         self.assertEqual(proc.returncode, 2)
-        self.assertIn(b"stdin is still open, add </dev/null", err)
+        self.assertIn(b"no input on stdin for 1 s", err)
+        self.assertIn(b"add </dev/null", err)
         self.assertEqual(proc.stdout.read(), b"")
 
     def test_client_stdin_slow_with_data_succeeds(self):
@@ -190,6 +191,23 @@ class ExecTest(unittest.TestCase):
                 stdin=devnull, capture_output=True, env=self.client_env())
         self.assertEqual(proc.returncode, 0, proc.stderr)
         self.assertEqual(proc.stdout, b"")
+
+    def test_client_stdio_roundtrip(self):
+        # broker-client --stdio as a real process, the way the jira-mcp stubs
+        # run it: spawn, one exchange, EOF, exit code. This is the path that
+        # broke when the fix dropped the socket import (nothing else ran the
+        # client in stdio mode), so it must run the process, not the module.
+        proc = subprocess.Popen(
+            [sys.executable, os.path.join(BASE, "broker-client"),
+             "--stdio", "cat"],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE, env=self.client_env())
+        proc.stdin.write(b"ping\n")
+        proc.stdin.flush()
+        self.assertEqual(proc.stdout.readline(), b"ping\n")
+        proc.stdin.close()  # stdin EOF: cat exits
+        proc.wait(timeout=10)
+        self.assertEqual(proc.returncode, 0, proc.stderr.read())
 
 
 class SpawnTest(unittest.TestCase):

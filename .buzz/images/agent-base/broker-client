@@ -25,6 +25,7 @@ import base64
 import json
 import os
 import select
+import socket
 import sys
 import urllib.request
 
@@ -76,7 +77,9 @@ def read_stdin():
     fd = sys.stdin.fileno()
     ready, _, _ = select.select([fd], [], [], STDIN_TIMEOUT)
     if not ready:
-        die("stdin is still open, add </dev/null")
+        die(f"no input on stdin for {STDIN_TIMEOUT:.0f} s. If this call needs "
+            "no input, add </dev/null. If it reads from a pipe, write the "
+            "input to a file first and use < file.")
     data = sys.stdin.buffer.read(MAX_STDIN + 1)
     if len(data) > MAX_STDIN:
         die("stdin too large")
@@ -140,8 +143,12 @@ def stdio(tool):
                 if channel == 1:
                     sys.stdout.buffer.write(payload)
                     sys.stdout.buffer.flush()
+                    # Stream EOF is not the end: the server always follows it
+                    # with the exit frame (it joins the pumps first), so keep
+                    # reading. Returning here dropped the exit code and made
+                    # every stdio call exit 1 even when the tool succeeded.
                     if length == 0:
-                        return
+                        continue
                 elif channel == 2:
                     sys.stderr.buffer.write(payload)
                     sys.stderr.buffer.flush()
