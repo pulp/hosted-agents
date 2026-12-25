@@ -58,19 +58,18 @@ spec:
           type: RuntimeDefault
       containers:
       - name: promoter
-        # v0.3.1 (28702802, PR 167 at 4bb5f3a), registry digest. Pinned by
-        # digest, never a tag. On top of v0.3.0's internal root CA and
-        # rehearsal ASSUMED pass, this build fixes the two v0.63.6
-        # stoppers: the fork branch is cut and committed in one call with
-        # start_project/start_sha (the fork lags behind upstream and the
-        # old branch call failed on its 400, misread as "already exists"),
-        # and a wake is owed by tag with its commit resolved at the post,
-        # never to the target_commitish placeholder "main". GitLab's own
-        # message rides into the pod log; the branch check asks GitLab to
-        # filter by source_branch, and a legacy "main" wake in the state
-        # file is mapped to the one stopped release or dropped with a log
-        # line.
-        image: ghcr.io/pulp/alcove-promoter@sha256:16e825a15580e152a62d68aca77d03a69d056dd2485e25b0008b4de2d5bdb986
+        # v0.3.2 (20eeddc, PR 171 at 9df6f7d), registry digest. Pinned by
+        # digest, never a tag. On top of v0.3.1, this build writes the
+        # release's 40-hex commit as the saas target's ref, never its tag,
+        # which the app-interface schema refuses
+        # (^([0-9a-f]{40}|master|main|internal|stable)$, the check that
+        # failed v0.63.7's merge request 50 seconds after it opened), and
+        # a promotion merge request whose own checks failed (pipeline or
+        # status checks) wakes alcove-dev at once with
+        # staging_mr_checks_failed / production_mr_checks_failed instead
+        # of running the merge timeout out as "slow"; the release keeps
+        # its place. Rollback digest: 16e825a15580e152a62d68aca77d03a69d056dd2485e25b0008b4de2d5bdb986.
+        image: ghcr.io/pulp/alcove-promoter@sha256:3d25606724a76f16a8b45f5e0f00e3a119201cfdf16bc14775ecc2cb27b7a4ba
         imagePullPolicy: IfNotPresent
         args: ["-write"]
         securityContext:
