@@ -12,6 +12,7 @@ import os
 import subprocess
 import sys
 import threading
+import time
 import unittest
 import urllib.request
 
@@ -139,6 +140,71 @@ class ExecTest(unittest.TestCase):
             env=dict(os.environ, BROKER_PORT=str(self.server.port)))
         self.assertEqual(proc.returncode, 0)
         self.assertEqual(proc.stdout, b"in through the stub\n")
+
+    def client_proc(self, stdin_timeout=None):
+        env = dict(os.environ, BROKER_PORT=str(self.server.port))
+        if stdin_timeout is not None:
+            env["BROKER_STDIN_TIMEOUT"] = str(stdin_timeout)
+        return subprocess.Popen(
+            [sys.executable, os.path.join(BASE, "broker-client"), "cat", "-"],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            env=env)
+
+    def test_client_stdin_open_and_silent_errors(self):
+        # A wrapper started in the background with stdin still open used to
+        # hang forever on read(); it must error instead (staff 82a5e4ce), and
+        # never proceed with an empty body. Short timeout so the test is fast.
+        # No communicate(): it closes the child's stdin even with no input,
+        # which is exactly the hang this test must not let happen.
+        proc = self.client_proc(stdin_timeout=1)
+        try:
+            proc.wait(timeout=15)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait()
+            self.fail("broker-client hung on an open, silent stdin")
+        err = proc.stderr.read()
+        self.assertEqual(proc.returncode, 2)
+        self.assertIn(b"stdin is still open, add </dev/null", err)
+
+    def test_client_stdin_slow_but_with_data(self):
+        # Data arriving within the window is read to the end and forwarded,
+        # exactly as before the fix.
+        proc = self.client_proc()
+        def feed():
+            time.sleep(0.5)
+            proc.stdin.write(b"late but real\n")
+            proc.stdin.close()
+        t = threading.Thread(target=feed)
+        t.start()
+        try:
+            out = proc.stdout.read()
+            err = proc.stderr.read()
+            proc.wait(timeout=30)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait()
+            self.fail("broker-client never returned after stdin closed")
+        finally:
+            t.join()
+        self.assertEqual(proc.returncode, 0)
+        self.assertEqual(out, b"late but real\n")
+
+    def test_client_stdin_closed_pipe(self):
+        # An immediately closed pipe is EOF, not a hang: the call proceeds
+        # with empty stdin as before.
+        proc = self.client_proc()
+        proc.stdin.close()
+        try:
+            out = proc.stdout.read()
+            err = proc.stderr.read()
+            proc.wait(timeout=30)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait()
+            self.fail("broker-client hung on a closed stdin pipe")
+        self.assertEqual(proc.returncode, 0)
+        self.assertEqual(out, b"")
 
 
 class SpawnTest(unittest.TestCase):

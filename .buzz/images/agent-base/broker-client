@@ -24,7 +24,9 @@ not a fallback to reading some local file (there is none to read).
 import base64
 import json
 import os
+import select
 import socket
+import stat
 import sys
 import urllib.request
 
@@ -60,12 +62,29 @@ def post(path, obj):
 
 
 def read_stdin():
-    """The caller's stdin, forwarded as the wrapper's stdin."""
+    """The caller's stdin, forwarded as the wrapper's stdin.
+
+    A wrapper started in the background with its stdin still open would block
+    forever on a plain read (nothing ever closes the pipe; staff 82a5e4ce), so
+    on a pipe we wait for the first byte and error out when none arrives in
+    time. Never continue with an empty stdin instead: a slow pipe would then
+    send an empty body. Once bytes arrive, read to the end as before.
+    """
     if sys.stdin.isatty() or sys.stdin is None:
         return b""
-    data = sys.stdin.buffer.read(MAX_STDIN + 1)
-    if len(data) > MAX_STDIN:
-        die("stdin too large")
+    fd = sys.stdin.fileno()
+    if stat.S_ISFIFO(os.fstat(fd).st_mode):
+        timeout = float(os.environ.get("BROKER_STDIN_TIMEOUT", "10"))
+        if not select.select([fd], [], [], timeout)[0]:
+            die("stdin is still open, add </dev/null")
+    data = b""
+    while True:
+        chunk = os.read(fd, 65536)
+        if not chunk:
+            break
+        data += chunk
+        if len(data) > MAX_STDIN:
+            die("stdin too large")
     return data
 
 
