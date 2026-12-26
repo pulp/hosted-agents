@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # reach-selftest: prove, one table at a time, what PulpBot can and cannot reach.
 # For every system in its image (Jira, GitHub, GitLab, the Pulp API, GlitchTip,
-# Sumo Logic, CloudWatch Logs, and the on demand ones: OpenShift, AWS RDS PI,
-# GABI) it reports three
+# Sumo Logic, CloudWatch Logs, the standing read-only OpenShift tokens, the
+# shared RDS Performance Insights read keys; on demand: GABI) it reports three
 # facts, never a secret value: is the credential mounted, is the host reachable
 # through the pod's egress, and does one harmless read succeed (or the exact
 # error). Read only: every call here is a GET or a read wrapper, so the self test
@@ -184,18 +184,18 @@ else
 fi
 row "Sumo Logic, the Search Job API via sumo-search" "$sumo_cred" "see proof" "$sumo_proof"
 
-# --- OpenShift (oc, per person token by DM) -----------------------------------
-# No credential is held: the token is collected from the requester by DM. Each
-# API server still gets a reachability call; without a token an answer is 403,
-# which proves the route and TLS. The 6443 servers present internal certs, so
-# the reach call does not verify them (nothing sensitive is sent).
-for cluster in prod prod-workers stage stage-workers ephemeral; do
+# --- OpenShift (oc-ro, the standing read-only ServiceAccount tokens) ----------
+# The four Pulp namespaces have read-only pulp-agents-readonly ServiceAccounts
+# (app-interface, staff e468162d): the token is mounted per cluster and oc-ro
+# holds it, get pods -o name is the cheapest real read. Without a token the API
+# server still answers (403), which proves the route and TLS. The ephemeral
+# cluster has no standing token, so it stays a reachability-only row.
+for cluster in pulp-prod pulp-prod-workers pulp-stage pulp-stage-workers; do
   case "$cluster" in
-    prod)          url="https://api.crcp01ue1.o9m8.p1.openshiftapps.com:6443" ;;
-    prod-workers)  url="https://api.pulpp01ue1.ugjo.p3.openshiftapps.com:443" ;;
-    stage)         url="https://api.crcs02ue1.urby.p1.openshiftapps.com:6443" ;;
-    stage-workers) url="https://api.pulps01ue1.59uj.p3.openshiftapps.com:443" ;;
-    ephemeral)     url="https://api.crc-eph.r9lp.p1.openshiftapps.com:6443" ;;
+    pulp-prod)          url="https://api.crcp01ue1.o9m8.p1.openshiftapps.com:6443" ;;
+    pulp-prod-workers)  url="https://api.pulpp01ue1.ugjo.p3.openshiftapps.com:443" ;;
+    pulp-stage)         url="https://api.crcs02ue1.urby.p1.openshiftapps.com:6443" ;;
+    pulp-stage-workers) url="https://api.pulps01ue1.59uj.p3.openshiftapps.com:443" ;;
   esac
   code="$(http_code "$url")"
   if [ "$code" = "000" ]; then
@@ -203,8 +203,33 @@ for cluster in prod prod-workers stage stage-workers ephemeral; do
   else
     reach="reachable (HTTP $code without a token)"
   fi
-  row "OpenShift $cluster via oc" "on demand: no credential held" "$reach" "no read run: needs the requester's token by DM"
+  oc_cred=no
+  [ -s "/run/secrets/readonly/$cluster/token" ] && oc_cred=yes
+  oc_proof=""
+  if [ "$oc_cred" = yes ] && command -v oc-ro >/dev/null; then
+    if out="$(timeout 30 oc-ro "$cluster" get pods -o name 2>&1)"; then
+      if [ -n "$(printf '%s' "$out" | tr -d '[:space:]')" ]; then
+        n="$(printf '%s' "$out" | grep -c '^pod/')"
+        oc_proof="oc-ro $cluster get pods -o name: $n pod(s)"
+      else
+        oc_proof="unknown: oc-ro $cluster exited 0 with no output"
+      fi
+    else
+      oc_proof="oc-ro $cluster get pods failed: $(printf '%s' "$out" | tail -1)"
+    fi
+  else
+    oc_proof="skipped: no token mounted"
+  fi
+  row "OpenShift $cluster via oc-ro (read only)" "$oc_cred" "$reach" "$oc_proof"
 done
+
+code="$(http_code https://api.crc-eph.r9lp.p1.openshiftapps.com:6443)"
+if [ "$code" = "000" ]; then
+  eph_reach="unreachable"
+else
+  eph_reach="reachable (HTTP $code without a token)"
+fi
+row "OpenShift ephemeral (crc-eph)" "no standing access" "$eph_reach" "reach only: no standing token; anything beyond the four standing namespaces needs an ask"
 
 # --- AWS, CloudWatch Logs (the shared log-consumer credential) ----------------
 # The pulp-agents-cloudwatch-logs Secret mounts the log-consumer-pulp-agents
@@ -228,8 +253,30 @@ else
 fi
 row "AWS, CloudWatch Logs via cloudwatch-logs" "$cw_cred" "$aws_reach" "$cw_proof"
 
-# --- AWS, RDS Performance Insights (per person creds by DM) --------------------
-row "AWS, RDS PI via aws" "on demand: no credential held" "$aws_reach" "no read run: needs the requester's short lived credentials by DM"
+# --- AWS, RDS Performance Insights (the shared read-only PI keys) --------------
+# The pulp-agents-{prod,stage}-performance-insights Secrets mount the shared
+# read-only keys (app-interface !223699); rds-pi holds them (staff e468162d),
+# the same way cloudwatch-logs holds the log-consumer keys.
+# describe-db-instances is the cheapest real read: the proof counts instances,
+# names no identifiers, no customer data.
+pi_cred="no"
+{ [ -s /run/secrets/performance-insights-prod/aws_access_key_id ] && [ -s /run/secrets/performance-insights-prod/aws_secret_access_key ]; } && pi_cred=yes
+pi_proof=""
+if [ "$pi_cred" = yes ] && command -v rds-pi >/dev/null; then
+  if out="$(timeout 60 rds-pi prod rds describe-db-instances 2>&1)"; then
+    n="$(printf '%s' "$out" | jq -r '.DBInstances | length' 2>/dev/null)"
+    if [ -n "$n" ]; then
+      pi_proof="rds-pi prod rds describe-db-instances: $n instance(s)"
+    else
+      pi_proof="unknown: rds-pi answered but the count was unreadable"
+    fi
+  else
+    pi_proof="rds-pi prod rds describe-db-instances failed: $(printf '%s' "$out" | tail -1)"
+  fi
+else
+  pi_proof="skipped: no credential"
+fi
+row "AWS, RDS PI via rds-pi (read only)" "$pi_cred" "$aws_reach" "$pi_proof"
 
 # --- GABI (read only SQL, cluster token by DM) --------------------------------
 gabi_code="$(http_code https://gabi-pulp-prod.apps.rosa.pulpp01ue1.ugjo.p3.openshiftapps.com/query)"

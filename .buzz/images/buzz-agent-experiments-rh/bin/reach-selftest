@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # reach-selftest: prove, one table at a time, what experiments-rh can and cannot
 # reach. For every system in its image (Jira, GitHub, GitLab, Sumo Logic,
-# CloudWatch Logs, and the standing read-only OpenShift tokens; on demand: AWS
-# RDS PI) it reports three facts, never a secret value: is the credential
+# CloudWatch Logs, the standing read-only OpenShift tokens, and the shared RDS
+# Performance Insights read keys) it reports three facts, never a secret value: is the credential
 # mounted, is the host reachable through the pod's egress, and does one
 # harmless read succeed (or the exact error). Read only: every call here is a
 # GET or a read wrapper, so the self test can never change anything. No
@@ -228,8 +228,30 @@ else
 fi
 row "AWS, CloudWatch Logs via cloudwatch-logs" "$cw_cred" "$aws_reach" "$cw_proof"
 
-# --- AWS, RDS Performance Insights (per person creds by DM) --------------------
-row "AWS, RDS PI via aws-creds" "on demand: no credential held" "$aws_reach" "no read run: needs the requester's short lived credentials by DM"
+# --- AWS, RDS Performance Insights (the shared read-only PI keys) --------------
+# The pulp-agents-{prod,stage}-performance-insights Secrets mount the shared
+# read-only keys (app-interface !223699); rds-pi holds them (staff e468162d),
+# the same way cloudwatch-logs holds the log-consumer keys.
+# describe-db-instances is the cheapest real read: the proof counts instances,
+# names no identifiers, no customer data.
+pi_cred="no"
+{ [ -s /run/secrets/performance-insights-prod/aws_access_key_id ] && [ -s /run/secrets/performance-insights-prod/aws_secret_access_key ]; } && pi_cred=yes
+pi_proof=""
+if [ "$pi_cred" = yes ] && command -v rds-pi >/dev/null; then
+  if out="$(timeout 60 rds-pi prod rds describe-db-instances 2>&1)"; then
+    n="$(printf '%s' "$out" | jq -r '.DBInstances | length' 2>/dev/null)"
+    if [ -n "$n" ]; then
+      pi_proof="rds-pi prod rds describe-db-instances: $n instance(s)"
+    else
+      pi_proof="unknown: rds-pi answered but the count was unreadable"
+    fi
+  else
+    pi_proof="rds-pi prod rds describe-db-instances failed: $(printf '%s' "$out" | tail -1)"
+  fi
+else
+  pi_proof="skipped: no credential"
+fi
+row "AWS, RDS PI via rds-pi (read only)" "$pi_cred" "$aws_reach" "$pi_proof"
 
 # --- assemble -----------------------------------------------------------------
 stamp="$(date -u '+%Y-%m-%d %H:%M UTC')"
@@ -238,7 +260,7 @@ msg="experiments-rh capabilities self test, $stamp. Proof, not description: ever
 | system | credential | host reachable | harmless read |
 |---|---|---|---|
 $(cat "$run")
-Local binaries with no host of their own (git, curl, jq, validate_state) are not listed. A credential shown as no means the mounted Secret lacks it; on demand rows hold nothing by design and the credentials arrive by DM for that session."
+Local binaries with no host of their own (git, curl, jq, validate_state) are not listed. A credential shown as no means the mounted Secret lacks it."
 
 printf '%s\n' "$msg"
 
