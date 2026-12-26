@@ -424,14 +424,23 @@ def decide(pr, files, types, org, reviews):
                     distinct.append(r)
             who = author_role or f"login {pr.get('author')} (not on the org chart)"
             if len(distinct) < t["count"] or (t["one_of"] and not any(r["role"] in t["one_of"] for r in distinct)):
+                # The comment names the roles still missing, not just the requirement, so a green pull request
+                # short of a line says who it waits on (Brian's Claude, staff 346cf5c4, 2026-12-25).
+                have = {r["role"] for r in distinct}
+                waiting = [r for r in t["roles"] if r not in have and r != author_role and r not in below_author]
                 why.append(f"{name}: needs {t['count']} review lines from {t['count']} different roles"
                            + (f", one from {' or '.join(t['one_of'])}" if t["one_of"] else "")
-                           + f" (author: {who})")
+                           + f"; waiting on {' or '.join(waiting) or 'no role that may still approve it'}"
+                           + f" (counted: {', '.join(sorted(have)) or 'none'}; author: {who})")
             else:
                 counted.extend(distinct[:t["count"]])
         elif not ok:
             who = author_role or f"login {pr.get('author')} (not on the org chart)"
-            why.append(f"{name}: needs a review line from {' or '.join(t['roles'])} (author: {who})")
+            # Same filter as ok: a line from the author's own role, or a role reporting to it, never counts, so
+            # the comment names only the roles that can actually complete it.
+            waiting = [r for r in t["roles"] if r != author_role and r not in below_author]
+            why.append(f"{name}: needs a review line from {' or '.join(waiting) or 'no role that may approve it'}"
+                       f" (author: {who})")
         else:
             counted.extend(r for r in ok if r not in counted)
     # Every type waits for the head sha's check runs (Brian's Claude, staff f7e854e9, 2026-12-25, after PR 177 merged

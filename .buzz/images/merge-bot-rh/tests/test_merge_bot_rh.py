@@ -526,6 +526,25 @@ class TwoApprovals(unittest.TestCase):
         self.assertIn("one from brian or dkliban or ddebrito or brians-claude", " ".join(d["why"]))
         self.assertIn("alcove-dev", " ".join(d["why"]))
 
+    def test_the_why_names_the_roles_still_missing(self):
+        # PR 168's case (staff 346cf5c4): green, one line in, the comment says who it waits on. A line already
+        # counted leaves only the remaining roles; a line from the author's own role never appears as a fix.
+        d = self.d([review("brians-claude")])
+        self.assertIn("waiting on brian or dkliban or ddebrito or cos-rh", " ".join(d["why"]), d["why"])
+        self.assertIn("counted: brians-claude", " ".join(d["why"]), d["why"])
+        d = self.d([review("cos-rh")])
+        self.assertIn("waiting on brian or dkliban or ddebrito or brians-claude", " ".join(d["why"]), d["why"])
+        self.assertIn("counted: cos-rh", " ".join(d["why"]), d["why"])
+        d = self.d([])
+        self.assertIn("counted: none", " ".join(d["why"]), d["why"])
+
+    def test_a_single_line_type_never_names_the_authors_own_role(self):
+        # A definition change authored by brians-claude: its own line can never complete it and neither can
+        # cos-rh's (a role reporting to it), so the comment names only the people who can.
+        d = decide(pr(author="bmbouter"), files(".buzz/agents/pulpbot/charter.md"), [])
+        self.assertEqual(d["why"][0], "definition: needs a review line from brian or dkliban or ddebrito"
+                                    " (author: brians-claude)", d["why"])
+
 
 def fork_pr(n=7, author="alcove-bot", repo="alcove-bot/hosted-agents", **kw):
     return {"number": n, "author": author, "head": SHA, "draft": False, "base": "main", "head_repo": repo, **kw}
