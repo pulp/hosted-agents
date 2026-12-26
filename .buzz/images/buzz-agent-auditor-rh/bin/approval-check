@@ -38,6 +38,28 @@ For each commit in the range (merges skipped):
              it (merge-bot-rh and cos-rh both push as hosted-pulp-bot) is
              trusted. It covers merge-bot-rh's squash merges and Brian's
              Claude's admin merges that cite their review line.
+
+Typed review lines (the RH repo, any repo carrying the merge-bot config):
+  when .buzz/config/merge-bot/change-types.yaml, roster.yaml and the org
+  chart it names are all readable at the commit's first parent, the review
+  line path above stops using the flat APPROVER_KEYS list and judges per
+  change type, from those same files at that same tree, exactly as
+  merge-bot-rh decides: each changed file takes the first type whose paths
+  match, the event's signer takes the org-chart role its pubkey holds, and
+  a type is satisfied by a review line from a role the type names, never
+  the author's own role and never a role that reports to the author; a
+  type that asks count lines needs that many distinct roles with one from
+  one_of; a type whose auto or author_alone list carries the author's role
+  needs no line (the auto line below covers how those merges prove
+  themselves). The PR's author is bound through GitHub as in SELF-REVIEW
+  below, so a cos-rh line on a pull request another role authored counts
+  where the definition type names cos-rh, and never on cos-rh's own. A
+  commit on a type no line satisfies is BAD naming the type and the roles
+  that may sign it. When the config is not readable at the parent (an
+  instance without it, a commit older than it), the flat APPROVER_KEYS
+  list is the judge, as before; the two cannot drift on RH, where the bot
+  and this check read one shared source.
+
   MISSING no "Approved by" line, or only short ids, and no review line.
   OK      also: merge-bot-rh's squash merges of change types that need no
           review line, whose body says "Reviews: none required (auto,
@@ -99,9 +121,13 @@ Configuration, all from the environment:
                      (unset: no SELF-REVIEW lines)
   SELF_REVIEW_LOGIN  GitHub login of the author those keys belong to
   AUTO_LOGIN_ROLES   comma separated login=role pairs whose pull requests may
-                     merge on the auto line (unset: the auto line counts
-                     nowhere). The role must sit in the change type's auto
-                     list, exactly as merge-bot-rh decides it.
+                     merge on the auto line; the fallback when the repo has
+                     no roster/org chart at the commit's parent. With the
+                     roster readable the login to role map comes from it and
+                     the org chart instead, the same source the bot reads,
+                     so the baked list cannot drift from it. The role must
+                     sit in the change type's auto list, exactly as
+                     merge-bot-rh decides it.
   CLOCK_SLACK        seconds a yes may postdate its commit (default 300)
   BUZZ               path to the buzz CLI (default: buzz); it needs
                      BUZZ_RELAY_URL and BUZZ_PRIVATE_KEY for an identity that
@@ -321,42 +347,54 @@ def have_commit(head, pr):
     return False
 
 
-def check_review_line(event_id, sha, pr, commit_time):
-    """None when event_id is a review line that backs the squash commit sha of PR pr, else why not."""
+def review_event(event_id, sha, pr, commit_time):
+    """(ev, None) when event_id is a well formed review line that backs the squash commit sha of PR
+    pr, else (None, why). This binds the event to the commit; who may sign it is the caller's
+    judgement (the baked approver list, or the change type's review roles)."""
     ev, thread = fetch_thread(event_id)
     if ev is None:
-        return thread
+        return None, thread
     why = event_valid(ev)
     if why:
-        return why
-    if ev["pubkey"].lower() not in APPROVERS:
-        return f"signed by {ev['pubkey'][:8]}, not an approver"
+        return None, why
     if ev["created_at"] > commit_time + SLACK:
-        return "created after the commit"
+        return None, "created after the commit"
     if ev["created_at"] < commit_time - MAX_REVIEW_AGE:
-        return f"older than {MAX_REVIEW_AGE // 86400} days at the commit"
+        return None, f"older than {MAX_REVIEW_AGE // 86400} days at the commit"
     first = ev["content"].splitlines()[0].strip() if ev["content"] else ""
     m = re.fullmatch(r"review: " + re.escape(REVIEW_REPO) + r"#(\d+) ([0-9a-f]{40}) approve", first)
     if not m:
-        return f"not a review line for {REVIEW_REPO}"
+        return None, f"not a review line for {REVIEW_REPO}"
     if pr is not None and m.group(1) != pr:
-        return f"a review of #{m.group(1)}, not #{pr}"
+        return None, f"a review of #{m.group(1)}, not #{pr}"
     pr, head = m.group(1), m.group(2)
     parents = git("show", "-s", "--format=%P", sha).split()
     if len(parents) != 1:
-        return "not a squash commit (it has more than one parent)"
+        return None, "not a squash commit (it has more than one parent)"
     used = soft_git("log", "--format=%H", "-F", "-i", f"--grep={event_id}", parents[0])
     if used is None:
-        return f"could not read the history of {parents[0][:7]}"
+        return None, f"could not read the history of {parents[0][:7]}"
     if used.split():
-        return f"already used by {used.split()[0][:7]}, a review line is single use"
+        return None, f"already used by {used.split()[0][:7]}, a review line is single use"
     if not have_commit(head, pr):
-        return f"reviewed head {head[:7]} is not on origin"
+        return None, f"reviewed head {head[:7]} is not on origin"
     out = soft_git("merge-tree", "--write-tree", parents[0], head)
     if out is None:
-        return f"reviewed head {head[:7]} does not merge cleanly onto {parents[0][:7]}"
+        return None, f"reviewed head {head[:7]} does not merge cleanly onto {parents[0][:7]}"
     if out.split()[0] != git("rev-parse", f"{sha}^{{tree}}").strip():
-        return f"the commit is not reviewed head {head[:7]} squashed onto its parent"
+        return None, f"the commit is not reviewed head {head[:7]} squashed onto its parent"
+    return ev, None
+
+
+def check_review_line(event_id, sha, pr, commit_time):
+    """None when event_id is a review line that backs the squash commit sha of PR pr and its signer
+    sits on the baked approver list, else why not. The legacy judge for repos and commits without
+    the merge-bot config; the typed path below reads who may sign from the config instead."""
+    ev, why = review_event(event_id, sha, pr, commit_time)
+    if ev is None:
+        return why
+    if ev["pubkey"].lower() not in APPROVERS:
+        return f"signed by {ev['pubkey'][:8]}, not an approver"
     return None
 
 
@@ -400,6 +438,25 @@ def bound_author(sha, named, head):
 
 # ---- the auto line (merge-bot-rh merges that need no review) ----
 
+def _split_top(s):
+    """s split on the commas that sit outside every bracket, so an inline list or mapping may hold
+    nested lists and mappings (the org chart's {github: [login]} entries do)."""
+    parts, depth, cur = [], 0, ""
+    for ch in s:
+        if ch in "[{":
+            depth += 1
+        elif ch in "]}":
+            depth -= 1
+        if ch == "," and depth == 0:
+            parts.append(cur)
+            cur = ""
+        else:
+            cur += ch
+    if cur.strip():
+        parts.append(cur)
+    return parts
+
+
 def _inline_value(s, anchors):
     """A scalar, inline list or inline mapping, resolving anchors; None when not understood."""
     s = s.strip()
@@ -415,11 +472,11 @@ def _inline_value(s, anchors):
         inner = s[1:-1].strip()
         if not inner:
             return []
-        out = [_inline_value(x, anchors) for x in inner.split(",")]
+        out = [_inline_value(x, anchors) for x in _split_top(inner)]
         return None if any(v is None for v in out) else out
     if s.startswith("{") and s.endswith("}"):
         out = {}
-        for part in s[1:-1].split(","):
+        for part in _split_top(s[1:-1]):
             if ":" not in part:
                 return None
             k, v = part.split(":", 1)
@@ -437,12 +494,12 @@ _TYPE_KEYS = {"name", "paths", "review", "authors", "author_alone", "auto"}
 _REVIEW_KEYS = {"roles", "count", "one_of"}
 
 
-def parse_change_types(text):
-    """[(name, paths, auto)] in file order, or None whenever the file is not the exact shape this
-    parser knows (it fails closed: the auto line is then never accepted). A hand-rolled reader for
-    the YAML subset change-types.yaml uses, since approval-check stays stdlib only; it mirrors
-    merge_bot_rh.load_types' strictness (unknown keys refuse) so a config that grew a key forces a
-    look here instead of being silently half-read."""
+def _yaml_doc(text):
+    """The document as a dict, or None whenever the file is not the exact shape this parser knows
+    (it fails closed). A hand-rolled reader for the YAML subset the merge-bot config files use
+    (change-types.yaml, roster.yaml, the org chart), since approval-check stays stdlib only; the
+    merge-bot test suite holds its answer against pyyaml's for the same files, so the two cannot
+    drift apart."""
     lines = []
     buf = buf_indent = None
     for raw in text.splitlines():
@@ -471,14 +528,18 @@ def parse_change_types(text):
             while pos < len(lines) and lines[pos][0] == indent and lines[pos][1].startswith("- "):
                 rest = lines[pos][1][2:]
                 pos += 1
-                if ":" not in rest:
-                    return None, pos
-                item, pos = mapping(rest, pos, indent + 2)
-                if item is None:
-                    return None, pos
-                out.append(item)
+                if ":" in rest:  # a mapping item, as change-types.yaml's types are
+                    item, pos = mapping(rest, pos, indent + 2)
+                    if item is None:
+                        return None, pos
+                    out.append(item)
+                else:  # a plain scalar item, as roster.yaml's login lists are
+                    val = _inline_value(rest, anchors)
+                    if val is None:
+                        return None, pos
+                    out.append(val)
             return out, pos
-        return mapping(first, pos, indent)
+        return mapping(first, pos + 1, indent)  # pos past the first line: a block value below it is not the line itself
 
     def mapping(first, pos, indent):
         """(value, next_pos) for a mapping whose first `key: value` is first; further keys at indent."""
@@ -513,8 +574,26 @@ def parse_change_types(text):
     doc, end = block(0, 0)
     if doc is None or end != len(lines) or not isinstance(doc, dict):
         return None
-    unknown = set(doc) - {"people", "approvers", "auto", "definition_reviewers", "types"}
-    if unknown:
+    return doc
+
+
+_TYPE_TOP_KEYS = {"people", "approvers", "auto", "definition_reviewers", "types"}
+_ORG_ROLE_KEYS = {"pubkey", "github", "reports_to"}
+_ROSTER_KEYS = {"org_chart", "login_roles", "fork_logins", "review_channels"}
+
+
+def _str_list(v):
+    return v if isinstance(v, list) and all(isinstance(x, str) for x in v) else None
+
+
+def parse_change_types(text):
+    """[{"name", "paths", "roles", "count", "one_of", "authors", "author_alone", "auto"}] in file
+    order, or None whenever the file is not the exact shape this parser knows (it fails closed:
+    the auto line is then never accepted). The same fields merge_bot_rh.load_types reads, so the
+    judge and the bot see one table; its strictness (unknown keys refuse) mirrors load_types, so a
+    config that grew a key forces a look here instead of being silently half-read."""
+    doc = _yaml_doc(text)
+    if doc is None or set(doc) - _TYPE_TOP_KEYS:
         return None
     types = []
     for t in doc.get("types") or []:
@@ -525,11 +604,196 @@ def parse_change_types(text):
             return None
         if not isinstance(t.get("name"), str) or not isinstance(t.get("paths", []), list):
             return None
-        auto = t.get("auto") or []
-        if not isinstance(auto, list) or any(not isinstance(r, str) for r in auto):
+        for key in ("authors", "author_alone", "auto"):
+            v = _str_list(t.get(key) or [])
+            if v is None:
+                return None
+            t[key] = v
+        roles = _str_list(review.get("roles") or [])
+        one_of = _str_list(review.get("one_of") or [])
+        count = review.get("count") or 1
+        if roles is None or one_of is None or isinstance(count, bool):
             return None
-        types.append({"name": t["name"], "paths": [str(p) for p in t.get("paths") or []], "auto": auto})
+        try:
+            count = int(count)  # the inline reader keeps scalars as strings, pyyaml's int is matched here
+        except (TypeError, ValueError):
+            return None
+        types.append({"name": t["name"], "paths": [str(p) for p in t.get("paths") or []],
+                      "roles": roles, "count": count, "one_of": one_of,
+                      "authors": t["authors"], "author_alone": t["author_alone"], "auto": t["auto"]})
     return types
+
+
+def parse_org(text):
+    """{"keys": {pubkey: role}, "logins": {github login: role}, "up": {role: [roles it reports to]}}
+    from the org chart, or None when it is not the exact shape this parser knows. The same document
+    merge_bot_rh.load_org reads."""
+    doc = _yaml_doc(text)
+    if doc is None or set(doc) - {"roles"}:
+        return None
+    keys, logins, up = {}, {}, {}
+    for role, v in (doc.get("roles") or {}).items():
+        if not isinstance(role, str) or not isinstance(v, dict) or set(v) - _ORG_ROLE_KEYS:
+            return None
+        if v.get("pubkey") is not None and not isinstance(v["pubkey"], str):
+            return None
+        github = _str_list(v.get("github") or [])
+        reports = v.get("reports_to")
+        reports = _str_list(reports if isinstance(reports, list) else [reports] if reports else [])
+        if github is None or reports is None:
+            return None
+        if v.get("pubkey"):
+            keys[v["pubkey"].lower()] = role
+        for login in github:
+            logins[login.lower()] = role
+        up[role] = reports
+    return {"keys": keys, "logins": logins, "up": up}
+
+
+def parse_roster(text):
+    """{"org_chart", "login_roles", "fork_logins", "review_channels"} from roster.yaml, or None when
+    it is not the exact shape this parser knows. The same document merge_bot_rh reads."""
+    doc = _yaml_doc(text)
+    if doc is None or set(doc) - _ROSTER_KEYS:
+        return None
+    overrides = doc.get("login_roles") or {}
+    if not isinstance(overrides, dict) or any(not isinstance(k, str) or not isinstance(v, str)
+                                              for k, v in overrides.items()):
+        return None
+    fork_logins = _str_list(doc.get("fork_logins") or [])
+    review_channels = _str_list(doc.get("review_channels") or [])
+    org_chart = doc.get("org_chart")
+    if fork_logins is None or review_channels is None or not isinstance(org_chart, str):
+        return None
+    return {"org_chart": org_chart, "login_roles": {k.lower(): v for k, v in overrides.items()},
+            "fork_logins": fork_logins, "review_channels": review_channels}
+
+
+def above(org, role):
+    """Every role role reports to, directly or not. The same walk merge_bot_rh.above uses."""
+    out, todo = set(), list(org["up"].get(role, []))
+    while todo:
+        r = todo.pop()
+        if r not in out:
+            out.add(r)
+            todo.extend(org["up"].get(r, []))
+    return out
+
+
+# ---- the typed judge: the change type and who may sign it, one source with merge-bot-rh ----
+
+ORG_DEFAULT = ".buzz/config/org-chart.yaml"
+ROSTER_PATH = ".buzz/config/merge-bot/roster.yaml"
+_judged = {}  # sha -> (types, org, logins, why): the parent's config, read once per commit
+
+
+def judge_config(sha):
+    """(types, org, logins, None) at the commit's first parent, or (None, None, None, why) when the
+    merge-bot config is not all readable there. The same change-types.yaml, roster.yaml and org
+    chart merge-bot-rh decided with, read at the same tree, so the judge and the bot cannot drift
+    apart; a commit cannot approve itself by editing them, and an instance without the config keeps
+    the legacy baked-list judge."""
+    if sha in _judged:
+        return _judged[sha]
+    out = (None, None, None, None)
+    parents = git("show", "-s", "--format=%P", sha).split()
+    if not parents:
+        _judged[sha] = (*out[:3], "the commit has no parent, so the config the bot decided with is not readable")
+        return _judged[sha]
+    t = soft_git("show", f"{parents[0]}:{TYPES_PATH}")
+    r = soft_git("show", f"{parents[0]}:{ROSTER_PATH}")
+    types = parse_change_types(t) if t is not None else None
+    roster = parse_roster(r) if r is not None else None
+    if types is None or roster is None:
+        _judged[sha] = (*out[:3], f"{TYPES_PATH} and {ROSTER_PATH} are not both readable at the commit's parent "
+                                  "(what main held when the bot decided)")
+        return _judged[sha]
+    o = soft_git("show", f"{parents[0]}:{roster['org_chart'] or ORG_DEFAULT}")
+    org = parse_org(o) if o is not None else None
+    if org is None:
+        _judged[sha] = (*out[:3], f"the org chart ({roster['org_chart'] or ORG_DEFAULT}) is not readable at the "
+                                  "commit's parent")
+        return _judged[sha]
+    logins = {**org["logins"], **roster["login_roles"]}
+    _judged[sha] = (types, org, logins, None)
+    return _judged[sha]
+
+
+def typed_review(sha, subject, review_ids, commit_time):
+    """(status, why, landed event id) judging sha's review events per change type, or (None, why,
+    None) when the merge-bot config does not judge this commit (the legacy path applies). Mirrors
+    merge_bot_rh.decide: every changed file takes the first type whose paths match; a type is
+    satisfied by a review line from a role it names, never the author's own role and never one that
+    reports to the author; a count type needs that many distinct roles with one from one_of. The
+    author's role in a type's auto or author_alone list needs no line for that type, but a landing
+    with no valid review event at all is still BAD: line-less merges prove themselves through the
+    bot's auto line below, never through a typed pass here."""
+    types, org, logins, why_cfg = judge_config(sha)
+    if types is None:
+        return None, why_cfg, None
+    files = [f for f in git("diff-tree", "--no-commit-id", "--name-only", "-r", sha).splitlines() if f]
+    if not files:
+        return "BAD", "no file changes", None
+    used, bad = {}, []
+    for f in files:
+        t = next((t for t in types if any(_match(f, p) for p in t["paths"])), None)
+        if t is None:
+            bad.append(f"{f} matches no change type")
+            continue
+        used.setdefault(t["name"], t)
+    named = PR_SUBJECT.search(subject)
+    events, failed = [], []
+    for i in review_ids:
+        ev, why = review_event(i, sha, named.group(1) if named else None, commit_time)
+        role = org["keys"].get(ev["pubkey"].lower()) if ev is not None else None
+        if ev is None:
+            failed.append(f"review {i[:8]}: {why}")
+        elif role is None:
+            failed.append(f"review {i[:8]}: signed by {ev['pubkey'][:8]}, a key no org-chart role holds")
+        else:
+            events.append({"id": i, "role": role, "pubkey": ev["pubkey"].lower()})
+    pr, login, why_author = bound_author(sha, named.group(1) if named else None, None)
+    if login is None:
+        status = "UNKNOWN" if why_author.startswith("GitHub API:") else "BAD"
+        return status, f"the pull request's author is not bound ({why_author})", None
+    author_role = logins.get(login.lower())
+    below_author = {r for r in org["up"] if author_role and author_role in above(org, r)}
+    counted, missing = [], []
+    for name, t in sorted(used.items()):
+        if author_role and (author_role in t["auto"] or author_role in t["author_alone"]):
+            continue  # this type needs no line from this author (the auto line below proves the merge)
+        ok = [e for e in events if e["role"] in t["roles"] and e["role"] != author_role
+              and e["role"] not in below_author]
+        who = author_role or f"login {login} (not on the org chart)"
+        if not t["roles"]:
+            missing.append(f"{name}: no review can approve this type")
+        elif t["count"] > 1:
+            distinct = []
+            for e in ok:
+                if e["role"] not in [d["role"] for d in distinct]:
+                    distinct.append(e)
+            if len(distinct) < t["count"] or (t["one_of"] and not any(e["role"] in t["one_of"] for e in distinct)):
+                missing.append(f"{name}: needs {t['count']} review lines from {t['count']} different roles"
+                               + (f", one from {' or '.join(t['one_of'])}" if t["one_of"] else "")
+                               + f" (author: {who})")
+            else:
+                counted.extend(distinct[:t["count"]])
+        elif not ok:
+            missing.append(f"{name}: needs a review line from {' or '.join(t['roles'])} (author: {who})")
+        else:
+            counted.extend(e for e in ok if e not in counted)
+    if missing or bad:
+        return "BAD", "; ".join(bad + failed + missing), None
+    if not counted:
+        own = [e for e in events if e["role"] == author_role or e["role"] in below_author]
+        if own:
+            return "BAD", (f"a review line never approves its own role's pull request (author: "
+                           f"{author_role or login}); a line-less merge proves itself through the bot's "
+                           "auto line"), None
+        return "BAD", ("every type needs no line from this author, but no named review line holds up either; "
+                       "a line-less merge proves itself through the bot's auto line"), None
+    landed = next((e["id"] for e in counted if e["pubkey"] in SELF_KEYS), counted[0]["id"])
+    return "OK", f"review {', '.join(sorted({e['id'][:8] for e in counted}))} per change type", landed
 
 
 def _match(path, pattern):
@@ -555,25 +819,34 @@ def commit_meta(sha):
 def check_auto_none(sha):
     """None when merge-bot-rh's 'Reviews: none required (auto, checks passed)' body holds up for sha,
     else ("bad", why) or ("unknown", why). The line's text is never trusted: the commit must be
-    GitHub's own merge of a pull request authored by a login AUTO_LOGIN_ROLES maps, and every changed
+    GitHub's own merge of a pull request authored by a login the roster maps (AUTO_LOGIN_ROLES as the
+    fallback when the repo carries no merge-bot config), and every changed
     file must itself work out to a change type whose auto list carries that role. The rules are read
     at the first parent, never at the commit itself, so a commit cannot approve itself by editing
     them. The local checks run first (GitHub allows 60 unauthenticated calls an hour and each commit
     costs two), and a GitHub read that fails is "unknown", never clean."""
-    if not AUTO_LOGIN_ROLES:
-        return "bad", "no AUTO_LOGIN_ROLES set, so the auto line counts nowhere"
     parents = git("show", "-s", "--format=%P", sha).split()
     if not parents:
         return "bad", "the commit has no parent, so the rules that held when the bot decided are not readable"
     files = [f for f in git("diff-tree", "--no-commit-id", "--name-only", "-r", sha).splitlines() if f]
     if not files:
         return "bad", "no file changes"
-    cfg = soft_git("show", f"{parents[0]}:{TYPES_PATH}")
-    if cfg is None:
-        return "bad", f"{TYPES_PATH} is not readable at the commit's parent (what main held when the bot decided)"
-    types = parse_change_types(cfg)
-    if types is None:
-        return "bad", f"{TYPES_PATH} is not the shape the parser knows"
+    # With the merge-bot config readable at the parent, the login to role map comes from the roster
+    # and the org chart, the same source the bot reads; AUTO_LOGIN_ROLES is the fallback for
+    # instances and old commits without it.
+    types, _org, logins, _why = judge_config(sha)
+    if types is not None:
+        login_roles, role_map_name = logins, "the roster"
+    else:
+        if not AUTO_LOGIN_ROLES:
+            return "bad", "no AUTO_LOGIN_ROLES set and no roster at the parent, so the auto line counts nowhere"
+        login_roles, role_map_name = {k.lower(): v for k, v in AUTO_LOGIN_ROLES.items()}, "AUTO_LOGIN_ROLES"
+        cfg = soft_git("show", f"{parents[0]}:{TYPES_PATH}")
+        if cfg is None:
+            return "bad", f"{TYPES_PATH} is not readable at the commit's parent (what main held when the bot decided)"
+        types = parse_change_types(cfg)
+        if types is None:
+            return "bad", f"{TYPES_PATH} is not the shape the parser knows"
     for f in files:
         t = next((t for t in types if any(_match(f, p) for p in t["paths"])), None)
         if t is None:
@@ -584,9 +857,9 @@ def check_auto_none(sha):
     author, committer, verified, why = commit_meta(sha)
     if author is None:
         return "unknown", f"commit not readable on GitHub ({why})"
-    role = AUTO_LOGIN_ROLES.get(author.lower())
+    role = login_roles.get(author.lower())
     if role is None:
-        return "bad", f"commit author {author} is not a login AUTO_LOGIN_ROLES maps"
+        return "bad", f"commit author {author} is not a login {role_map_name} maps"
     if committer != "web-flow":
         return "bad", f"committer {committer or '?'} is not web-flow, so not a GitHub merge"
     if not verified:
@@ -682,13 +955,26 @@ def check_commit(sha):
             LANDED[sha] = i
             return "OK", f"yes {i[:8]}", subject
         reasons.append(f"{i[:8]}: {why}")
-    named = PR_SUBJECT.search(subject)
-    for i in review_ids:
-        why = check_review_line(i, sha, named.group(1) if named else None, commit_time)
-        if why is None:
-            LANDED[sha] = i
-            return "OK", f"review {i[:8]}", subject
-        reasons.append(f"review {i[:8]}: {why}")
+    # Review lines: judged per change type from the merge-bot config when the commit's parent
+    # carries it, so the type of the change decides who may sign it; the baked approver list
+    # otherwise, as before.
+    typed = typed_review(sha, subject, review_ids, commit_time)
+    status, why, landed = typed
+    if status is not None:
+        if status == "OK":
+            LANDED[sha] = landed
+            return "OK", why, subject
+        if status == "UNKNOWN":
+            return "UNKNOWN", why, subject
+        reasons = [why]
+    else:
+        named = PR_SUBJECT.search(subject)
+        for i in review_ids:
+            why = check_review_line(i, sha, named.group(1) if named else None, commit_time)
+            if why is None:
+                LANDED[sha] = i
+                return "OK", f"review {i[:8]}", subject
+            reasons.append(f"review {i[:8]}: {why}")
     if auto_line:
         res = check_auto_none(sha)
         if res is None:

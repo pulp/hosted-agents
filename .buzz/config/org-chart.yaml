@@ -5,8 +5,9 @@
 # agent end to end; there is no GM. cos-rh reports to Brian and Brian's Claude (Brian's decisions, 2026-12-14 staff
 # 541a7c50 and 2026-12-18 staff 89074cb7).
 # An agent role carries no pubkey here: its key is in .buzz/agents/<slug>/agent.yaml.
-# This file is enforcement: cos-rh authors and merges .buzz/ changes including this one (Brian's decision, 2026-12-14,
-# staff 541a7c50); a change to who may approve or instruct still needs a yes from Brian, Dennis or Decko.
+# This file is enforcement: cos-rh authors it and merge-bot-rh merges it, like every change here (Brian's Claude,
+# staff 77be74e2, 2026-12-26, replacing the 2026-12-14 hand-merge decision 541a7c50); a change to who may approve
+# or instruct still needs a yes from Brian, Dennis or Decko.
 roles:
   brian: {pubkey: 763c87084f3b5afb6c422411601d135c57545bdc14a8d46499c1130c1b5735c1, github: [bmbouter]}
   dkliban: {pubkey: 643fc9b6baf936feaa6b8dc3951948de4fb3bc16eef0ec08b5f00b11db84d710, github: [dkliban]}

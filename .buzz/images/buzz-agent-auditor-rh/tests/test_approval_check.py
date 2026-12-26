@@ -15,8 +15,11 @@ from pathlib import Path
 
 SCRIPT = Path(__file__).resolve().parents[1] / "bin" / "approval-check"
 CONFIG = Path(__file__).resolve().parents[4] / ".buzz/config/merge-bot/change-types.yaml"
+ROSTER = Path(__file__).resolve().parents[4] / ".buzz/config/merge-bot/roster.yaml"
+ORG = Path(__file__).resolve().parents[4] / ".buzz/config/org-chart.yaml"
 BC = "b2c27984dfa4d40e8a221f76015b51202856735a3e65df03e374114419d2b4db"
 COS = "6a14bf7b3d7259f77e5b40a4817a084b11002f54e585eda431c4befa5d150c0d"
+BRIAN = "763c87084f3b5afb6c422411601d135c57545bdc14a8d46499c1130c1b5735c1"
 OTHER = "1" * 64
 EV = "e" * 64
 
@@ -435,7 +438,8 @@ class ChangeTypesParser(unittest.TestCase):
         self.assertIsNotNone(types)
         by = {t["name"]: t for t in types}
         self.assertEqual([t["name"] for t in types],
-                         ["enforcement", "trust", "promoter", "images", "deploy", "staff", "definition", "docs"])
+                         ["enforcement", "trust", "promoter", "broker", "images", "deploy", "staff",
+                          "definition", "docs"])
         for name in ("images", "staff", "definition", "docs"):
             self.assertIn("cos-rh", by[name]["auto"], name)
         for name in ("enforcement", "trust", "promoter", "deploy"):
@@ -635,6 +639,152 @@ class AutoNone(Repo):
         status, why, _ = ac.check_commit(sha)
         self.assertEqual(status, "BAD")
         self.assertIn("matches no change type", why)
+
+
+class TypedReview(Repo):
+    """The typed judge (Brian's Claude's audit ask of 2026-12-26, staff 77be74e2): with the merge-bot
+    config at the commit's parent, who may sign a review line comes from the change type and the org
+    chart, the same files merge-bot-rh decides with, not the baked approver list, so cos-rh's line
+    counts on another role's definition change and never on its own, and a type that needs no line
+    still has to prove its merge through the bot's auto line."""
+
+    def setUp(self):
+        super().setUp()
+        cfg = self.r / ".buzz/config/merge-bot"
+        cfg.mkdir(parents=True)
+        (cfg / "change-types.yaml").write_text(CONFIG.read_text())
+        (cfg / "roster.yaml").write_text(ROSTER.read_text())
+        (self.r / ".buzz/config").mkdir(exist_ok=True)
+        (self.r / ".buzz/config/org-chart.yaml").write_text(ORG.read_text())
+        git(self.r, "add", ".buzz")
+        git(self.r, "commit", "-q", "-m", "config")
+
+    def change(self, path):
+        """A PR head changing one file, and main checked out again."""
+        n = len(git(self.r, "branch", "--list", "pr*").splitlines())
+        git(self.r, "checkout", "-q", "-b", f"pr{n}")
+        p = self.r / path
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(f"changed {n}\n")
+        git(self.r, "add", path)
+        git(self.r, "commit", "-q", "-m", "pr change")
+        head = git(self.r, "rev-parse", "HEAD")
+        git(self.r, "checkout", "-q", "main")
+        return head
+
+    def bot_body(self, reviews=()):
+        """A merge-bot-rh body: the reviews it counted and the event ids it cited."""
+        lines = ["Change types: definition"]
+        lines.append("Reviews: " + ("; ".join(f"{role} {key[:8]} event {eid}" for role, key, eid in reviews)
+                                    or "none required"))
+        return "\n".join(lines) + f"\n\nMerged-by: merge-bot-rh\nReview-events: {' '.join(r[2] for r in reviews) or 'none'}"
+
+    def events(self, ac, signers, head):
+        """One review line event per (event id: pubkey), all reviewing this head of PR 12."""
+        evs = {eid: {"id": eid, "pubkey": key, "created_at": int(time.time()) - 60,
+                     "content": f"review: pulp/hosted-agents#12 {head} approve"}
+               for eid, key in signers.items()}
+        ac.fetch_thread = lambda i: (evs[i], [evs[i]]) if i in evs else (None, "not found")
+
+    def stub(self, ac, author):
+        ac.commit_pulls = lambda sha: ([{"number": 12, "user": {"login": author},
+                                         "merge_commit_sha": sha,
+                                         "head": {"sha": "h" * 40, "repo": {"full_name": "pulp/hosted-agents"}}}],
+                                       None)
+
+    def landed_sha(self, path, reviews, subject="merge-bot-rh merged #12 at x (#12)"):
+        head = self.change(path)
+        return head, self.squash(head, self.bot_body(reviews), subject=subject)
+
+    def test_cos_rh_line_on_another_authors_definition_change_is_ok(self):
+        ac = load()
+        head, sha = self.landed_sha(".buzz/agents/pulpbot/charter.md", [("cos-rh", COS, EV)])
+        self.events(ac, {EV: COS}, head)
+        self.stub(ac, "alcove-bot")
+        status, why, _ = ac.check_commit(sha)
+        self.assertEqual(status, "OK")
+        self.assertIn("per change type", why)
+
+    def test_brians_claudes_line_counts_the_same_way(self):
+        ac = load()
+        head, sha = self.landed_sha(".buzz/agents/pulpbot/charter.md", [("brians-claude", BC, EV)])
+        self.events(ac, {EV: BC}, head)
+        self.stub(ac, "alcove-bot")
+        self.assertEqual(ac.check_commit(sha)[0], "OK")
+
+    def test_cos_rh_line_on_its_own_change_is_bad(self):
+        ac = load()
+        head, sha = self.landed_sha(".buzz/agents/pulpbot/charter.md", [("cos-rh", COS, EV)])
+        self.events(ac, {EV: COS}, head)
+        self.stub(ac, "hosted-pulp-bot")
+        status, why, _ = ac.check_commit(sha)
+        self.assertEqual(status, "BAD")
+        self.assertIn("never approves its own role", why)
+        self.assertIn("author: cos-rh", why)
+
+    def test_a_line_from_a_key_no_role_holds_is_bad(self):
+        ac = load()
+        head, sha = self.landed_sha(".buzz/agents/pulpbot/charter.md", [("cos-rh", OTHER, EV)])
+        self.events(ac, {EV: OTHER}, head)
+        self.stub(ac, "alcove-bot")
+        status, why, _ = ac.check_commit(sha)
+        self.assertEqual(status, "BAD")
+        self.assertIn("a key no org-chart role holds", why)
+
+    def test_a_deploy_change_without_a_line_is_reported(self):
+        ac = load()
+        head, sha = self.landed_sha("deploy/buzz-agents/pulpbot-deployment.yaml", [],
+                                    subject="merge-bot-rh merged #12 at x (#12)")
+        status, why, _ = ac.check_commit(sha)
+        self.assertEqual(status, "MISSING")
+        self.assertIn("no 'Approved by ... <event id>' line and no review line", why)
+
+    def test_the_same_deploy_change_with_an_auto_line_is_bad(self):
+        ac = load()
+        head = self.change("deploy/buzz-agents/pulpbot-deployment.yaml")
+        sha = self.squash(head, BOT_BODY, subject="merge-bot-rh merged #12 at x (#12)")
+        self.stub(ac, "hosted-pulp-bot")
+        status, why, _ = ac.check_commit(sha)
+        self.assertEqual(status, "BAD")
+        self.assertIn("is type deploy, which has no auto list", why)
+
+    def test_an_auto_type_merges_with_no_line_through_the_roster_map(self):
+        """No AUTO_LOGIN_ROLES at all: the login to role map is the roster and org chart at the
+        parent, the same source the bot reads, and the staff type is auto for cos-rh."""
+        ac = load(auto_roles="")
+        head = self.change(".buzz/staff/promises.md")
+        sha = self.squash(head, BOT_BODY, subject="merge-bot-rh merged #12 at x (#12)")
+        ac.commit_meta = lambda s: ("hosted-pulp-bot", "web-flow", True, None)
+        self.stub(ac, "hosted-pulp-bot")
+        self.assertEqual(ac.check_commit(sha)[:2],
+                         ("OK", "auto (merge-bot-rh, change type auto for the role)"))
+
+    def test_a_promoter_change_needs_two_lines(self):
+        ac = load()
+        other = "f" * 64
+        first = "d" * 64
+        head, one = self.landed_sha(".buzz/images/alcove-promoter/release.py", [("cos-rh", COS, first)])
+        self.events(ac, {first: COS}, head)
+        self.stub(ac, "alcove-bot")
+        status, why, _ = ac.check_commit(one)
+        self.assertEqual(status, "BAD")
+        self.assertIn("needs 2 review lines from 2 different roles, one from brian or dkliban or "
+                      "ddebrito or brians-claude", why)
+        head, two = self.landed_sha(".buzz/images/alcove-promoter/release.py",
+                                    [("cos-rh", COS, EV), ("brian", BRIAN, other)])
+        self.events(ac, {EV: COS, other: BRIAN}, head)
+        self.stub(ac, "alcove-bot")
+        status, why, _ = ac.check_commit(two)
+        self.assertEqual(status, "OK")
+
+    def test_the_author_not_being_bound_is_unknown(self):
+        ac = load()
+        head, sha = self.landed_sha(".buzz/agents/pulpbot/charter.md", [("cos-rh", COS, EV)])
+        self.events(ac, {EV: COS}, head)
+        ac.commit_pulls = lambda s: (None, "GitHub API: HTTPError")
+        status, why, _ = ac.check_commit(sha)
+        self.assertEqual(status, "UNKNOWN")
+        self.assertIn("the pull request's author is not bound", why)
 
 
 if __name__ == "__main__":

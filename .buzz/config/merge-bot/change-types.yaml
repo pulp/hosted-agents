@@ -9,8 +9,9 @@
 # cos-rh. brians-claude's review lines approve every type a person's do (Brian's decision, 2026-12-18, staff
 # 89074cb7, reversing the 541a7c50 exclusion), and its own pull requests still need a line from Brian, Dennis or
 # Decko: a line never approves a pull request from its own role.
-# cos-rh merges its own .buzz/ pull requests by hand (Brian's decision, 2026-12-14, staff 541a7c50), so the bot
-# normally only sees pull requests outside the .buzz paths and ones the team still routes through review lines.
+# merge-bot-rh is the only merger on this repository, cos-rh's own .buzz/ pull requests included (Brian's Claude,
+# staff 77be74e2, 2026-12-26, replacing the 2026-12-14 hand-merge decision 541a7c50): every landing goes through
+# the bot, on a review line or on an auto type's green checks.
 # brians-claude is in no auto list: its pull requests still need a line from a person (Brian's decision, 2026-12-14,
 # staff 541a7c50), unchanged by the auto-merge decision.
 # Review line: `review: pulp/hosted-agents#<n> <40 hex head sha> approve`.
@@ -24,7 +25,7 @@ types:
 # Enforcement: the bot, its config, the org chart, its build and deploy, the auditor that checks everyone, the
 # promise-watcher whose verified and unblocked posts the bot and the agents act on, and every workflow that builds
 # or tests these (publishing images is trust, not routine). cos-rh authors it (Brian's decision, 2026-12-14, staff
-# 541a7c50; it merges its own .buzz/ parts by hand), and only a person may approve it.
+# 541a7c50; the bot merges it like everything else), and only a person may approve it.
 - name: enforcement
   paths: [.buzz/config/**, .buzz/images/merge-bot-rh/**, deploy/buzz-agents/merge-bot-rh-*,
           .github/workflows/test-buzz-merge-bot-rh.yml,

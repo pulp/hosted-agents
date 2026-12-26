@@ -8,7 +8,11 @@
 #
 # Pinned judge: the check this runs is /usr/local/bin/approval-check, the copy baked
 # into this image at build. It is NOT the copy inside the clone, so a change to the
-# repo's own tools cannot change the Auditor's judge.
+# repo's own tools cannot change the Auditor's judge. Who may sign a review line, and
+# which changes need no line, it reads from the clone's own change-types.yaml,
+# roster.yaml and org-chart.yaml at each commit's parent, the same table merge-bot-rh
+# decides with (Brian's Claude's audit ask of 2026-12-26, staff 77be74e2); the baked
+# env below only judges the direct "Approved by" yes in a GM thread.
 #
 # One read only identity (auditor-rh): the repo is public, so the clone needs no
 # credential; a read-only GitHub token, when Vault mounts one, is written into HOME

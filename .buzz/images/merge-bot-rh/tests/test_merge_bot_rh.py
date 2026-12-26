@@ -912,5 +912,45 @@ class RepoConfig(unittest.TestCase):
         self.assertIn("brians-claude", org["keys"].values())
 
 
+class ApprovalCheckParity(unittest.TestCase):
+    """approval-check's stdlib YAML readers must answer exactly what merge-bot's pyyaml readers do
+    for the real config files, so the auditor's judge and the bot read one table and cannot drift
+    apart (Brian's Claude's audit ask of 2026-12-26, staff 77be74e2)."""
+
+    @classmethod
+    def setUpClass(cls):
+        import importlib.machinery
+        import importlib.util
+        path = os.path.join(REPO_ROOT, ".buzz", "images", "buzz-agent-auditor-rh", "bin", "approval-check")
+        loader = importlib.machinery.SourceFileLoader("approval_check_rh", path)
+        spec = importlib.util.spec_from_loader("approval_check_rh", loader)
+        cls.ac = importlib.util.module_from_spec(spec)
+        loader.exec_module(cls.ac)
+
+    def test_change_types_match_load_types(self):
+        text = repo_file(".buzz/config/merge-bot/change-types.yaml")
+        self.assertEqual(self.ac.parse_change_types(text), m.load_types(text))
+
+    def test_org_chart_matches_load_org(self):
+        text = repo_file(".buzz/config/org-chart.yaml")
+        self.assertEqual(self.ac.parse_org(text), m.load_org(text))
+
+    def test_roster_matches_the_bot_reading(self):
+        text = repo_file(".buzz/config/merge-bot/roster.yaml")
+        parsed = self.ac.parse_roster(text)
+        yaml_roster = m.yaml.safe_load(text) or {}
+        self.assertIsNotNone(parsed)
+        self.assertEqual(parsed["org_chart"], yaml_roster.get("org_chart", ".buzz/config/org-chart.yaml"))
+        self.assertEqual(parsed["login_roles"],
+                         {str(k).lower(): str(v) for k, v in (yaml_roster.get("login_roles") or {}).items()})
+        self.assertEqual(parsed["fork_logins"], [str(x) for x in yaml_roster.get("fork_logins") or []])
+        self.assertEqual(parsed["review_channels"], [str(x) for x in yaml_roster.get("review_channels") or []])
+
+    def test_a_config_the_parser_does_not_know_refuses(self):
+        self.assertIsNone(self.ac.parse_change_types("types:\n- name: x\n  paths: [a]\n  new_key: 1\n"))
+        self.assertIsNone(self.ac.parse_org("roles:\n  brian: {{pubkey: x, github: [bmbouter], odd: 1}}\n".replace("{{", "{").replace("}}", "}")))
+        self.assertIsNone(self.ac.parse_roster("org_chart: x\nlogin_roles: [not, a, mapping]\n"))
+
+
 if __name__ == "__main__":
     unittest.main()

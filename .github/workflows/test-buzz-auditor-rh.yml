@@ -20,7 +20,7 @@ jobs:
         run: |
           # merge-base, not the base tip: a stale merge ref must not skip or run the tests by mistake.
           base="$(git merge-base "${{ github.event.pull_request.base.sha }}" HEAD)"
-          if git diff --name-only "$base" HEAD | grep -qE '^(\.buzz/images/buzz-agent-auditor-rh/|\.github/workflows/test-buzz-auditor-rh\.yml)'; then
+          if git diff --name-only "$base" HEAD | grep -qE '^(\.buzz/images/buzz-agent-auditor-rh/|\.buzz/config/merge-bot/|\.buzz/config/org-chart\.yaml|\.github/workflows/test-buzz-auditor-rh\.yml)'; then
             echo "run=true" >> "$GITHUB_OUTPUT"
           else
             echo "run=false" >> "$GITHUB_OUTPUT"
