@@ -266,7 +266,11 @@ hold_child() {
 # PID 1 can always rely on.
 note_cut_turns() {
   command -v agent-cut-note >/dev/null 2>&1 || return 0
-  timeout "${AGENT_CUT_NOTE_SECONDS:-30}" agent-cut-note "$TURN_LOG" "$CLAUDE_CONFIG_DIR" || true
+  # -k: timeout's first SIGTERM cannot reach a process wedged in uninterruptible
+  # I/O on the state PVC, and without -k it then waits forever; SIGKILL cannot
+  # reach it either, but then the timeout returns instead of holding PID 1, and
+  # the container teardown that follows PID 1's exit ends the straggler.
+  timeout -k 5 "${AGENT_CUT_NOTE_SECONDS:-30}" agent-cut-note "$TURN_LOG" "$CLAUDE_CONFIG_DIR" || true
 }
 # Let the reader copy buzz-acp's last lines (a panic, the drain) to the log
 # before PID 1 exits and takes the container with it.
@@ -293,7 +297,21 @@ drain_child() {
   local cap=${1:-$DRAIN} waited=0
   while kill -0 "$child" 2>/dev/null && [ $waited -lt "$cap" ]; do sleep 1 & wait $!; waited=$((waited+1)); done
   kill -0 "$child" 2>/dev/null && { echo "agent-entrypoint: buzz-acp did not stop in ${cap}s; killing"; kill -KILL "$child" 2>/dev/null; }
-  while kill -0 "$child" 2>/dev/null; do wait "$child" 2>/dev/null; done
+  # Bounded: a SIGKILL cannot end a process wedged in uninterruptible I/O on
+  # the state PVC, and waiting for it held PID 1 to the kubelet's force kill
+  # (alcove-dev 2026-12-26 took the full 3600s grace). Give it
+  # AGENT_REAP_SECONDS, then exit anyway: PID 1's exit tears down the
+  # container and the straggler with it. Poll rather than wait, so the bound
+  # is a counter, not a blocking call.
+  local reaped=0
+  while kill -0 "$child" 2>/dev/null; do
+    if [ $reaped -ge "${AGENT_REAP_SECONDS:-60}" ]; then
+      echo "agent-entrypoint: buzz-acp still present ${reaped}s after SIGKILL; leaving it to container teardown"
+      return 0
+    fi
+    sleep 1 & wait $!
+    reaped=$((reaped+1))
+  done
 }
 while :; do
   start_acp
