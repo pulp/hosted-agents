@@ -1,4 +1,4 @@
-From 47e36b8ac08c8b2a3f42edaf5d063b139d14b634 Mon Sep 17 00:00:00 2001
+From d1d56aeb06ae55b945418408936331008404f559 Mon Sep 17 00:00:00 2001
 From: "cos-rh (AI agent)" <cos-rh@agents.pulpproject.org>
 Date: Sat, 26 Dec 2026 22:16:22 +0000
 Subject: [PATCH] buzz-acp: close idle thread sessions on a TTL
@@ -14,9 +14,9 @@ conversation scopes, and unstamped sessions are never reaped.
 Co-Authored-By: Claude Code <noreply@anthropic.com>
 ---
  crates/buzz-acp/src/config.rs |  12 ++
- crates/buzz-acp/src/lib.rs    |  46 +++++
+ crates/buzz-acp/src/lib.rs    |  48 ++++++
  crates/buzz-acp/src/pool.rs   | 310 ++++++++++++++++++++++++++++++++++
- 3 files changed, 368 insertions(+)
+ 3 files changed, 370 insertions(+)
 
 diff --git a/crates/buzz-acp/src/config.rs b/crates/buzz-acp/src/config.rs
 index 2330f479..029936bb 100644
@@ -63,7 +63,7 @@ index 2330f479..029936bb 100644
              typing_enabled: true,
              memory_enabled: true,
 diff --git a/crates/buzz-acp/src/lib.rs b/crates/buzz-acp/src/lib.rs
-index aa4c6b2b..2221cf99 100644
+index aa4c6b2b..36b4ff04 100644
 --- a/crates/buzz-acp/src/lib.rs
 +++ b/crates/buzz-acp/src/lib.rs
 @@ -3157,6 +3157,22 @@ async fn run_harness(
@@ -126,8 +126,24 @@ index aa4c6b2b..2221cf99 100644
                  _ = async {
                      match heartbeat.as_mut() {
                          Some(hb) => hb.tick().await,
+@@ -10273,6 +10319,7 @@ mod build_mcp_servers_tests {
+             config_path: std::path::PathBuf::from("./buzz-acp.toml"),
+             context_message_limit: 12,
+             max_turns_per_session: 0,
++            idle_session_ttl_secs: 0,
+             presence_enabled: true,
+             typing_enabled: true,
+             memory_enabled: false,
+@@ -11372,6 +11419,7 @@ mod error_outcome_emission_tests {
+             config_path: std::path::PathBuf::from("./buzz-acp.toml"),
+             context_message_limit: 12,
+             max_turns_per_session: 0,
++            idle_session_ttl_secs: 0,
+             presence_enabled: true,
+             typing_enabled: true,
+             memory_enabled: false,
 diff --git a/crates/buzz-acp/src/pool.rs b/crates/buzz-acp/src/pool.rs
-index 2bee8e63..70494e48 100644
+index 2bee8e63..4ed1b0ff 100644
 --- a/crates/buzz-acp/src/pool.rs
 +++ b/crates/buzz-acp/src/pool.rs
 @@ -157,6 +157,10 @@ pub struct SessionState {
@@ -324,7 +340,7 @@ index 2bee8e63..70494e48 100644
 +        // A conversation scope is never reaped even when old.
 +        let conv_scope = conv(ch);
 +        agent.state.sessions.insert(conv_scope.clone(), "sess-conv".into());
-+        agent.state.last_activity.insert(conv_scope, old);
++        agent.state.last_activity.insert(conv_scope.clone(), old);
 +
 +        let mut pool = AgentPool::from_slots(vec![Some(agent)]);
 +        for root in ["a", "b", "c", "d", "e", "f"] {
