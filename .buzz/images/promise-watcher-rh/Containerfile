@@ -1,7 +1,9 @@
 # promise-watcher-rh (.buzz/images/promise-watcher-rh/watcher.py): unblocks the RH org's promises by code, reminds
 # and escalates asks and waits, and serves each owner's wakes at GET /wakes/<role>.json. buzz-sprig gives the buzz
-# CLI; the same pinned digest as agent-base and merge-bot-rh.
-FROM ghcr.io/block/buzz-sprig@sha256:40c2775f21bcf299a70bfa65a2f8bc604209855ecea170b3fdd195c665791f8f
+# CLI. Built from sprig-rh (block/buzz 16eb0b66 plus the carried patches), the same digest as agent-base,
+# because upstream removed ghcr.io/block/buzz-sprig on 2026-12-10 (PR 10347) and the retired image could
+# disappear. Bump the digest deliberately with agent-base's.
+FROM ghcr.io/pulp/sprig-rh@sha256:99ed33c2027f20266ed7a61f1b53c939386c7928411f0402f2ddd9fb6e007da8
 LABEL org.opencontainers.image.source=https://github.com/pulp/hosted-agents
 USER root
 RUN apk add --no-cache python3 py3-yaml ca-certificates tzdata
