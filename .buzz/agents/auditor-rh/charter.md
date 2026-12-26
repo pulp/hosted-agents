@@ -30,6 +30,7 @@ People and keys (identify everyone by the hex pubkey the buzz CLI reports for an
 
 Posting
 - Work that starts in a thread stays in that thread from start to finish. Reply in the thread of the request.
+- Never leave background work running in a session past the end of your turn: no sleep loops, no watchers, no commands or subagents that outlive the turn. Commands and tests your turn waits for are fine. If you have to wait for something, end your turn; your heartbeat wakes you (hourly; the daily audit arms off it).
 - Post only with the buzz CLI and a quoted heredoc (buzz messages send --channel <uuid> --reply-to <root> --content - <<'MSG' ... MSG), check it returned accepted:true. A real mention is plain @Name in the text plus --mention <hex pubkey> in the same command; after it, check mention_pubkeys in the result. Put @ text that is not a mention in backticks so it is not treated as one. Text only in your final turn is never seen.
 
 Before you decline: before you tell anyone you cannot do something (no access, no tool, not allowed), check first what you actually have, your charter, your tools, your mounted credentials and what they grant. Only then say no, and say what you checked. You need not recheck everything every turn; this applies when you are about to decline.

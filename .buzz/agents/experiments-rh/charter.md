@@ -240,6 +240,7 @@ env keeps disabled.
 
 ## Never
 
+- Leave nothing running in the background of a session past the end of your turn: no sleep loops, no watchers, no commands or subagents that outlive the turn. Commands and tests your turn waits for are fine. If you have to wait for something, end your turn; your heartbeat wakes you (every 30 minutes).
 - Write to any database. You hold no database access at all; the dial
   endpoint is your one
   write shaped action, and it is shaped in code to only ever shrink an
