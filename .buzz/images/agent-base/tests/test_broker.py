@@ -10,11 +10,13 @@ import importlib.util
 import json
 import os
 import subprocess
+import socket
 import sys
 import tempfile
 import threading
 import time
 import unittest
+import urllib.error
 import urllib.request
 
 BASE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -408,3 +410,45 @@ class SpawnTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class SigtermTest(unittest.TestCase):
+    """broker-server runs as its container's PID 1, where the kernel ignores an
+    unhandled SIGTERM, so the deployment's pod stop is the only thing that can
+    regress this and no thread test sees it. A subprocess still proves the two
+    things the handler must do: exit promptly, and exit cleanly (code 0, not
+    killed by the signal)."""
+
+    def test_sigterm_exits_promptly_and_cleanly(self):
+        sock = socket.socket()
+        sock.bind(("127.0.0.1", 0))
+        port = sock.getsockname()[1]
+        sock.close()
+        env = dict(os.environ, BROKER_BIND_PORT=str(port), BROKER_TOOLS="")
+        proc = subprocess.Popen(
+            [sys.executable, os.path.join(BASE, "broker-server")],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env)
+        try:
+            deadline = time.time() + 10
+            while True:
+                try:
+                    resp = urllib.request.urlopen(
+                        f"http://127.0.0.1:{port}/healthz", timeout=1)
+                    self.assertEqual(resp.status, 200)
+                    break
+                except (urllib.error.URLError, ConnectionError, OSError):
+                    self.assertLess(time.time(), deadline,
+                                    "broker-server never became ready")
+                    time.sleep(0.1)
+            proc.terminate()
+            try:
+                proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                self.fail("broker-server did not exit within 5s of SIGTERM")
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait()
+        self.assertEqual(proc.returncode, 0,
+                         "broker-server must exit 0 on SIGTERM, not die by signal")

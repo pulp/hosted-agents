@@ -41,8 +41,10 @@ output is whatever they choose to print.
 import base64
 import json
 import os
+import signal
 import socket
 import subprocess
+import sys
 import tempfile
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -275,6 +277,14 @@ class Handler(BaseHTTPRequestHandler):
 
 
 def main():
+    # broker-start execs this, so broker-server is the container's PID 1, and
+    # the kernel ignores SIGTERM unless PID 1 handles it: without a handler a
+    # pod stop waited the whole 3600s grace for the kubelet's force kill
+    # (alcove-dev 2026-12-26, staff 7f0c35c0). As a native sidecar the kubelet
+    # signals us only after the agent container has exited, so the agent has
+    # already finished its turn and nothing still needs the broker: exit at
+    # once, the same way transcripts_server.py does.
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
     ThreadingHTTPServer((BIND_HOST, BIND_PORT), Handler).serve_forever()
 
 
