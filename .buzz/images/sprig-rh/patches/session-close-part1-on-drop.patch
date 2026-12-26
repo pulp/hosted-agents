@@ -464,7 +464,7 @@ index 7a7e3229..2bee8e63 100644
      /// Confirm that pending work for `scope` successfully claimed a worker.
      ///
      /// In particular, an expired busy-owner hold must not be consumed until
-@@ -8650,6 +8767,294 @@ printf '%s\n' '{{"jsonrpc":"2.0","id":0,"result":{{"stopReason":"end_turn"}}}}'"
+@@ -8650,6 +8767,328 @@ printf '%s\n' '{{"jsonrpc":"2.0","id":0,"result":{{"stopReason":"end_turn"}}}}'"
          );
      }
  
@@ -508,12 +508,14 @@ index 7a7e3229..2bee8e63 100644
 +        reply_delay: std::time::Duration,
 +    ) -> OwnedAgent {
 +        let quoted = capture.to_string_lossy().replace('\'', "'\\''");
-+        let delay_ms = reply_delay.as_millis();
++        // sleep takes seconds, not milliseconds — pass a fractional second
++        // value (0 for no delay) so a 300ms reply_delay is not a 300s stall.
++        let delay_s = reply_delay.as_secs_f64();
 +        let script = format!(
 +            "while IFS= read -r line; do \
 +                printf '%s\\n' \"$line\" >> '{quoted}'; \
 +                id=$(printf '%s' \"$line\" | sed -n 's/.*\"id\":\\([0-9][0-9]*\\).*/\\1/p'); \
-+                sleep {delay_ms} ; \
++                sleep {delay_s} ; \
 +                case \"$line\" in \
 +                    *'\"method\":\"session/close\"'*) printf '{{\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":{{}}}}\\n' \"$id\" ;; \
 +                    *'\"method\":\"session/new\"'*) printf '{{\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":{{\"sessionId\":\"fresh-sid\"}}}}\\n' \"$id\" ;; \
@@ -609,11 +611,28 @@ index 7a7e3229..2bee8e63 100644
 +
 +        // While the close is in flight the main loop is the only writer, so a
 +        // fresh session minted after the drain must be a different id and must
-+        // not be closed by it.
++        // not be closed by it. The drain must finish well inside
++        // SESSION_CLOSE_TIMEOUT with an empty outbox: the scripted reply lands
++        // after 0.3s, so an empty outbox this fast proves the close got its
++        // answer rather than being dropped by the timeout.
++        let drain_started = std::time::Instant::now();
 +        pool.drain_idle_pending_closes().await;
-+        let written = std::fs::read_to_string(&capture).expect("captured requests");
-+        assert!(written.contains("old-sess"));
-+        assert!(!written.contains("keep-sess"));
++        let drain_elapsed = drain_started.elapsed();
++        assert!(
++            drain_elapsed < SESSION_CLOSE_TIMEOUT,
++            "close answered in {:?}, bounded by {:?}",
++            drain_elapsed,
++            SESSION_CLOSE_TIMEOUT
++        );
++        assert!(
++            pool.agents[0]
++                .as_ref()
++                .expect("idle test agent")
++                .state
++                .pending_closes
++                .is_empty(),
++            "outbox emptied by the reply, not by a timeout drop"
++        );
 +        let agent = pool.agents[0].as_mut().expect("idle test agent");
 +        let fresh = agent
 +            .acp
@@ -621,6 +640,21 @@ index 7a7e3229..2bee8e63 100644
 +            .await
 +            .expect("fresh session minted after close");
 +        assert_eq!(fresh.session_id, "fresh-sid");
++        let written = std::fs::read_to_string(&capture).expect("captured requests");
++        assert!(written.contains("old-sess"));
++        assert!(!written.contains("keep-sess"));
++        // The close request must have been answered before the fresh session
++        // was minted: its capture line comes first.
++        let close_at = written
++            .find("old-sess")
++            .expect("captured the close request");
++        let new_at = written
++            .find("session/new")
++            .expect("captured the session/new request");
++        assert!(
++            close_at < new_at,
++            "close landed before the fresh session started: {written}"
++        );
 +    }
 +
 +    #[tokio::test]
