@@ -1,0 +1,105 @@
+#!/usr/bin/env bash
+# oc-pod-logs: read the pods and pod logs of this namespace with the pod-logs
+# ServiceAccount token projected into the broker container only (Brian's
+# Claude, alcove-bench 0baa4dbd, staff 4bdacf08, 2026-12-26). The Role allows
+# get and list on pods and get on pods/log, nothing else, and this wrapper
+# narrows further to exactly three fixed requests: list the pods, get one
+# pod, get one pod's log. There is no generic passthrough: the API path is
+# built from the verb, the namespace and names that must be DNS-shaped, so
+# nothing else in the cluster is reachable. The session container never sees
+# the token: only the broker mounts the projected volume, so the mount
+# boundary is the guard and no secret-guard config is needed for it here.
+#
+#   oc-pod-logs pods
+#   oc-pod-logs pod <name>
+#   oc-pod-logs logs <name> [since_seconds] [container]
+#
+# A pod or container name must start and end with a letter or digit and hold
+# only lowercase letters, digits, dots and dashes in between: a leading or
+# trailing dot or dash is refused, so ".." never passes. Agent pods run
+# several containers, and the API refuses a log request without a container
+# name for those, so the container argument exists; it gets the same strict
+# check as the pod name. The token is read from the mount, never from argv,
+# and the Authorization header reaches curl on stdin (-H @-), so it never
+# appears in any process's argv either. The kube-root-ca.crt ConfigMap is
+# projected beside it for TLS verification; the api server host comes from
+# the kubelet's KUBERNETES_SERVICE_HOST, the namespace from POD_NAMESPACE (a
+# fieldRef in the deployment), so the wrapper names no cluster and no host
+# itself. stdout is whatever the API returns; API errors go to stderr with
+# the status.
+#
+# The secret-broker split (leak-proofing, 2026-12-14): without BROKER_MODE
+# this forwards the whole call to the sidecar that alone holds the mount
+# (broker-client replays exit code and both streams). BROKER_MODE marks the
+# sidecar itself, where the code below runs with the volume in place.
+if [ -z "${BROKER_MODE:-}" ]; then exec broker-client oc-pod-logs "$@"; fi
+
+set -uo pipefail
+
+# POD_LOGS_MOUNT exists for the test (oc-pod-logs_test.sh) and defaults to the
+# broker's projected volume; the deployment never sets it.
+mount="${POD_LOGS_MOUNT:-/run/secrets/pod-logs}"
+tokfile="$mount/token"
+cafile="$mount/ca.crt"
+ns="${POD_NAMESPACE:-}"
+server="https://${KUBERNETES_SERVICE_HOST:-}:${KUBERNETES_SERVICE_PORT:-443}"
+
+usage() {
+  echo "usage: oc-pod-logs pods | pod <name> | logs <name> [since_seconds] [container]" >&2
+  exit 2
+}
+
+# A name must be DNS-shaped: only lowercase letters, digits, dots and dashes,
+# and it must start and end with a letter or digit. A leading or trailing dot
+# or dash is refused, so "" and ".." never pass. Used for pod and container
+# names both.
+name_ok() {
+  case "$1" in
+    ""|*[!a-z0-9.-]*|.*|-*|*.|*-) return 1 ;;
+    *) return 0 ;;
+  esac
+}
+
+[ -s "$tokfile" ] || { echo "oc-pod-logs: no token mounted at $tokfile" >&2; exit 2; }
+[ -s "$cafile" ] || { echo "oc-pod-logs: no cluster CA mounted at $cafile" >&2; exit 2; }
+case "$ns" in ""|*[!a-z0-9-]*|-*|*-) echo "oc-pod-logs: bad namespace" >&2; exit 2 ;; esac
+
+verb="${1:-}"; shift || true
+name="${1:-}"
+since="${2:-}"
+container="${3:-}"
+
+path=""
+case "$verb" in
+  pods) [ $# -eq 0 ] || usage; path="/api/v1/namespaces/$ns/pods" ;;
+  pod)  [ $# -eq 1 ] || usage
+        name_ok "$name" || usage
+        path="/api/v1/namespaces/$ns/pods/$name" ;;
+  logs)
+        [ $# -ge 1 ] && [ $# -le 3 ] || usage
+        name_ok "$name" || usage
+        case "$since" in *[!0-9]*) usage ;; esac
+        [ -n "$container" ] && { name_ok "$container" || usage; }
+        path="/api/v1/namespaces/$ns/pods/$name/log?follow=false"
+        [ -n "$since" ] && path="$path&sinceSeconds=$since"
+        [ -n "$container" ] && path="$path&container=$container"
+        ;;
+  *) usage ;;
+esac
+
+out=$(mktemp); trap 'rm -f "$out"' EXIT
+# The header goes in on stdin, so the token never shows in argv.
+status=$(printf 'Authorization: Bearer %s\n' "$(cat "$tokfile")" \
+  | curl -sS --cacert "$cafile" --max-time 60 -o "$out" -w '%{http_code}' \
+      -H @- "$server$path")
+code=$?
+if [ "$code" -ne 0 ]; then
+  echo "oc-pod-logs: request failed (curl exit $code)" >&2
+  exit 1
+fi
+if [ "$status" != 200 ]; then
+  echo "oc-pod-logs: HTTP $status" >&2
+  cat "$out" >&2
+  exit 1
+fi
+cat "$out"

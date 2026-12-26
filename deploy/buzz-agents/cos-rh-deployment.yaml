@@ -186,8 +186,13 @@ spec:
         # alarm's glob expects: /state/rh/claude/projects/*/*.jsonl.
         - name: TRANSCRIPTS_ROOT
           value: /state
+        # oc-pod-logs allowlisted ahead of its mount (PR 136): the broker
+        # refuses a tool that is not listed, and the stubs test on main
+        # requires every forwarding bin tool to be listed here. The mount
+        # and the ServiceAccount land in a later pull request, so until
+        # then the tool runs and fails closed on its missing token.
         - name: BROKER_TOOLS
-          value: git-credential-broker,github-api
+          value: git-credential-broker,github-api,oc-pod-logs
         resources:
           requests:
             cpu: 100m

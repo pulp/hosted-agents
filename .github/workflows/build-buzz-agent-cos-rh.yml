@@ -3,9 +3,27 @@ on:
   push:
     tags: ['buzz-agent-cos-rh-v*']
   workflow_dispatch:
+  pull_request:
+    paths: ['.buzz/images/buzz-agent-cos-rh/**', 'deploy/buzz-agents/cos-rh-deployment.yaml']
 
 jobs:
+  # On pull requests only the tests run; the build job below logs into ghcr
+  # and pushes, which a pull request must never do.
+  test:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - name: Test boot-resume
+        run: bash .buzz/images/buzz-agent-cos-rh/boot-resume_test.sh
+      - name: Test oc-pod-logs
+        run: bash .buzz/images/buzz-agent-cos-rh/oc-pod-logs_test.sh
+      - name: Test cos-tick
+        run: |
+          python3 -c "import yaml" 2>/dev/null || python3 -m pip install --quiet pyyaml
+          python3 -m unittest discover -s .buzz/images/buzz-agent-cos-rh/tests
   build:
+    if: github.event_name != 'pull_request'
     runs-on: ubuntu-latest
     permissions:
       contents: read

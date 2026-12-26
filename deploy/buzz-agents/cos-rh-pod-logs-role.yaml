@@ -1,0 +1,18 @@
+# The Role half of the cos-rh pod log reading grant (Brian's Claude, staff
+# 4bdacf08, 2026-12-26): get and list on pods and get on pods/log, nothing
+# else. No Secrets, no exec, no port-forward, no writes. One object per file,
+# the same layout as the agents-state-backup files.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: cos-rh-pod-logs
+  labels:
+    app: buzz-agent
+    agent: cos-rh
+rules:
+- apiGroups: [""]
+  resources: [pods]
+  verbs: [get, list]
+- apiGroups: [""]
+  resources: [pods/log]
+  verbs: [get]

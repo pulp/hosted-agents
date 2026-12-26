@@ -1,0 +1,18 @@
+# The RoleBinding half of the cos-rh pod log reading grant (Brian's Claude,
+# staff 4bdacf08, 2026-12-26): binds the cos-rh-pod-logs Role to the
+# cos-rh-pod-logs ServiceAccount. One object per file, the same layout as the
+# agents-state-backup files.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: cos-rh-pod-logs
+  labels:
+    app: buzz-agent
+    agent: cos-rh
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: cos-rh-pod-logs
+subjects:
+- kind: ServiceAccount
+  name: cos-rh-pod-logs
