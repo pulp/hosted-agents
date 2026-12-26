@@ -28,3 +28,11 @@ jobs:
       - name: Test
         if: steps.changed.outputs.run == 'true'
         run: python3 -m unittest discover -s .buzz/images/agent-base/tests
+      # Stop a real container and measure it: a PID 1 without a SIGTERM handler
+      # only shows up in a real container stop (staff 7f0c35c0, 2026-12-26).
+      # ubuntu-latest carries podman; the script builds the image locally.
+      - name: Container stop measurement
+        if: steps.changed.outputs.run == 'true'
+        run: |
+          command -v podman
+          bash .buzz/images/agent-base/agent-container_stop_test.sh
