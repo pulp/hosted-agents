@@ -147,8 +147,14 @@ spec:
             # suite_mode rides in the same pull request as the image pin
             # that reads it: report runs the staging work checks and
             # reports their result in the staging status without gating
-            # on it; decide makes a red check stop the release.
-            suite_mode: report
+            # on it; decide makes a red check stop the release. Flipped
+            # to decide after two green report passes (v0.63.15 and
+            # v0.63.16). Rollback to the v0.3.4 image is not just the
+            # digest swap below: suite_mode must be removed here and the
+            # PROMOTER_INTERNAL login entry returned to its earlier
+            # four-key version, because v0.3.4 refuses the two new keys
+            # and the mode key.
+            suite_mode: decide
         resources:
           requests:
             cpu: 50m
