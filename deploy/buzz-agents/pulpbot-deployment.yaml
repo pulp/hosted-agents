@@ -31,103 +31,6 @@ spec:
         seccompProfile:
           type: RuntimeDefault
       terminationGracePeriodSeconds: 3600
-      containers:
-      - name: agent
-        image: ghcr.io/pulp/buzz-agent-pulpbot@sha256:6e2fcd1a459cc0c017d554e439a15da43ca459039ca4ebf5ac123ad68c60024d  # v0.1.29, registry digest
-        imagePullPolicy: IfNotPresent
-        securityContext:
-          allowPrivilegeEscalation: false
-          capabilities:
-            drop:
-            - ALL
-        env:
-        - name: AGENT_SLUG
-          value: pulpbot
-        - name: AGENT_REVISION
-          value: v0.1.29
-        - name: AGENT_DEFINITION_REPO
-          value: https://github.com/pulp/hosted-agents.git
-        - name: AGENT_DEFINITION_REF
-          value: main
-        - name: AGENT_STATE_DIR
-          value: /state
-        - name: HOME
-          value: /home/agent
-        - name: KUBERNETES_NAMESPACE
-          valueFrom:
-            fieldRef:
-              fieldPath: metadata.namespace
-        - name: POD_NAME
-          valueFrom:
-            fieldRef:
-              fieldPath: metadata.name
-        - name: ANTHROPIC_BASE_URL
-          value: https://api.enmaas.devshift.net
-        - name: CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY
-          value: '1'
-        - name: ANTHROPIC_API_KEY
-          valueFrom:
-            secretKeyRef:
-              name: maas
-              key: token
-        # Phase 2 pair (leak-proofing): the nsec arrives by secretKeyRef, not a
-        # mounted Secret; every other credential lives in the broker sidecar.
-        - name: BUZZ_PRIVATE_KEY
-          valueFrom:
-            secretKeyRef:
-              name: agent-pulpbot
-              key: nsec
-        - name: ANTHROPIC_MODEL
-          value: rits/zai-org/glm-5-3
-        - name: ANTHROPIC_DEFAULT_OPUS_MODEL
-          value: rits/zai-org/glm-5-3
-        - name: ANTHROPIC_DEFAULT_SONNET_MODEL
-          value: rits/zai-org/glm-5-3
-        - name: ANTHROPIC_DEFAULT_HAIKU_MODEL
-          value: rits/zai-org/glm-5-3
-        - name: ANTHROPIC_SMALL_FAST_MODEL
-          value: rits/zai-org/glm-5-3
-        - name: HTTP_PROXY
-          value: ''
-        - name: HTTPS_PROXY
-          value: ''
-        - name: NO_PROXY
-          value: localhost,127.0.0.1,.svc,.cluster.local,10.128.0.0/14,172.30.0.0/16
-        - name: http_proxy
-          value: ''
-        - name: https_proxy
-          value: ''
-        - name: no_proxy
-          value: localhost,127.0.0.1,.svc,.cluster.local,10.128.0.0/14,172.30.0.0/16
-        - name: DISABLE_TELEMETRY
-          value: '1'
-        - name: AGENT_PUBKEY
-          value: 849e1ead3d5b32f9867673c57b4780cd4b5c9aa986496a712b5a79f3a1c3aa51
-        - name: STAFF_CHANNEL
-          value: ''
-        - name: PRESTOP
-          value: ''
-        lifecycle:
-          preStop:
-            exec:
-              command:
-              - /bin/sh
-              - -c
-              - '[ -n "$PRESTOP" ] && exec /usr/local/bin/agent-prestop || true'
-        resources:
-          requests:
-            cpu: 250m
-            memory: 1Gi
-          limits:
-            cpu: '1'
-            memory: 2Gi
-        volumeMounts:
-        - name: state
-          mountPath: /state
-        - name: home
-          mountPath: /home/agent
-        - name: session
-          mountPath: /run/agent-session
       # Native sidecar (k8s 1.28+; hcmais01ue1 is OpenShift 5.0): started before
       # the agent, and on stop terminated only after the agent container has
       # exited, so the agent keeps its credentials while it finishes an
@@ -245,7 +148,7 @@ spec:
           readOnly: true
       containers:
       - name: agent
-        image: ghcr.io/pulp/buzz-agent-pulpbot@sha256:e5d6668b5bb5f1574de517f525f00777b08a04cca9637b24114c69d1dde7dd52  # v0.1.27, registry digest
+        image: ghcr.io/pulp/buzz-agent-pulpbot@sha256:6e2fcd1a459cc0c017d554e439a15da43ca459039ca4ebf5ac123ad68c60024d  # v0.1.29, registry digest
         imagePullPolicy: IfNotPresent
         securityContext:
           allowPrivilegeEscalation: false
@@ -256,7 +159,7 @@ spec:
         - name: AGENT_SLUG
           value: pulpbot
         - name: AGENT_REVISION
-          value: v0.1.27
+          value: v0.1.29
         - name: AGENT_DEFINITION_REPO
           value: https://github.com/pulp/hosted-agents.git
         - name: AGENT_DEFINITION_REF
