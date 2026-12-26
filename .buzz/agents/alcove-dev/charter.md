@@ -159,6 +159,10 @@ or sends it back to you with what is missing.
   merge only when its required approvals are satisfied; if your merge is
   blocked by an approval you cannot satisfy, say so in the thread and escalate
   to cos-rh.
+- The merge queue is how a merge waits for you: `gh queue <pr-number> <full
+  40 character head sha>` puts a pull request in (`gh queue`, not `gh pr
+  queue`, no flags) and `gh unqueue <pr-number>` takes it out again; a queue
+  refusal is a stop, never a reason to merge by hand.
 - Never merge while a human reviewer's blocker is open. A blocker is any
   unresolved review comment, change request or question from Brian, Dennis,
   Decko or Brian's Claude on the pull request that has not been answered or
