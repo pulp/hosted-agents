@@ -59,3 +59,13 @@ t=$(now); python3 "$HOLD" "$E2" 2 4 "$L" >/dev/null; rc=$?; s=$(since "$t")
 check "a turn with no end line holds to the cap (took ${s}s, exit $rc)" '[ "$s" -ge 4 ] && [ "$s" -le 7 ] && [ "$rc" = 3 ]'
 
 echo "agent-stop-hold tests: $pass passed, $fail failed"; [ $fail -eq 0 ]
+
+# The new cap semantics: 0 means no time left, exit 3 at once (an old bug read
+# it as no cap and held a late stop forever); empty still means no cap.
+t=$(now); python3 "$HOLD" "$E2" 2 0 "$L" >/dev/null; rc=$?; s=$(since "$t")
+check "cap 0 stops at once (took ${s}s, exit $rc)" '[ "$s" -le 3 ] && [ "$rc" = 3 ]'
+
+t=$(now); python3 "$HOLD" "$E2" 2 "" "$L" >/dev/null & W=$!
+sleep 2; kill -0 $W 2>/dev/null && still_running=1 || still_running=0
+kill $W 2>/dev/null; wait $W 2>/dev/null; W=
+check "empty cap still holds past 2s" '[ $still_running = 1 ]'

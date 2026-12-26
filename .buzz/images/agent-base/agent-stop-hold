@@ -12,9 +12,12 @@ passes it on once the agent is idle, which takes both of:
   "turn starting for <label>" followed by an end line for that label. A long
   tool call or model request can leave the transcript quiet mid turn; this
   catches it. A turn that errors logs no end line, so it holds to the cap.
-<cap seconds> of 0 or an empty string means no cap: hold until idle. The stop
-path has a pod grace period to fit, but a definition refresh does not, and
-must never cut a turn short.
+<cap seconds> of 0 or less means no time left: exit 3 at once. An empty
+string or "-" means no cap: hold until idle. (An earlier version read a cap of
+0 as no cap, so a stop whose hold began more than STOP_HOLD after the pod's
+SIGTERM held forever instead of passing the signal on.) The stop path has a
+pod grace period to fit, but a definition refresh does not, and must never cut
+a turn short.
 Exits 0 when idle, 3 when <cap seconds> pass first; the caller sends SIGTERM
 either way.
 """
@@ -62,9 +65,16 @@ def open_turns(log: str) -> set:
 
 def main() -> int:
     config_dir, idle = sys.argv[1], float(sys.argv[2])
-    cap = float(sys.argv[3]) if sys.argv[3] else 0.0
+    raw_cap = sys.argv[3]
+    if raw_cap in ("", "-"):
+        cap = None  # no cap: hold until idle (a definition refresh)
+    else:
+        cap = float(raw_cap)  # <= 0 means no time left: stop at once
     log = sys.argv[4] if len(sys.argv) > 4 else ""
-    deadline = (time.time() + cap) if cap > 0 else None
+    if cap is not None and cap <= 0:
+        print("agent-stop-hold: no time left; stopping anyway", flush=True)
+        return 3
+    deadline = (time.time() + cap) if cap else None
     while True:
         last = last_write(config_dir)
         quiet_for = time.time() - last
