@@ -24,7 +24,11 @@ spec:
         app: buzz-agent
         agent: cos-rh
     spec:
-      serviceAccountName: default
+      # The pod-logs ServiceAccount (PR 136): its Role allows only get and
+      # list on pods and get on pods/log, so the projected token below can do
+      # nothing else. automountServiceAccountToken stays false: the token is
+      # projected explicitly, into the broker container only.
+      serviceAccountName: cos-rh-pod-logs
       automountServiceAccountToken: false
       securityContext:
         runAsNonRoot: true
@@ -36,7 +40,7 @@ spec:
         # buzz-agent-cos-rh-v0.2.4 (base v0.3.4, the broker reach fixes),
         # pinned by registry digest like the other agents. Ends cos-tick's
         # 404 on promises.md: v0.2.2 predates the move to pulp/hosted-agents.
-        image: ghcr.io/pulp/buzz-agent-cos-rh@sha256:2fd711b720f04c27dc7606a7f7c9a9902993447aa2ec9dbf4b92ab4b195c33f4  # v0.2.10, registry digest
+        image: ghcr.io/pulp/buzz-agent-cos-rh@sha256:f68efa2cd75655f1e640306efdffc89f6de837d751dacd634a61372925ac36dd  # v0.2.11, registry digest
         imagePullPolicy: IfNotPresent
         securityContext:
           allowPrivilegeEscalation: false
@@ -47,7 +51,7 @@ spec:
         - name: AGENT_SLUG
           value: cos-rh
         - name: AGENT_REVISION
-          value: v0.2.10
+          value: v0.2.11
         - name: AGENT_DEFINITION_REPO
           value: https://github.com/pulp/hosted-agents.git
         - name: AGENT_DEFINITION_REF
@@ -125,10 +129,10 @@ spec:
         resources:
           requests:
             cpu: 250m
-            memory: 1Gi
+            memory: 2Gi
           limits:
             cpu: '1'
-            memory: 4Gi
+            memory: 6Gi
         volumeMounts:
         - name: state
           mountPath: /state
@@ -145,7 +149,7 @@ spec:
       # no credential Secret (leak-proofing, staff 05d32ac1): its GitHub access
       # is only this broker.
       - name: broker
-        image: ghcr.io/pulp/buzz-agent-cos-rh@sha256:2fd711b720f04c27dc7606a7f7c9a9902993447aa2ec9dbf4b92ab4b195c33f4  # v0.2.10, registry digest
+        image: ghcr.io/pulp/buzz-agent-cos-rh@sha256:f68efa2cd75655f1e640306efdffc89f6de837d751dacd634a61372925ac36dd  # v0.2.11, registry digest
         imagePullPolicy: IfNotPresent
         command:
         - /usr/local/bin/broker-start
@@ -186,11 +190,15 @@ spec:
         # alarm's glob expects: /state/rh/claude/projects/*/*.jsonl.
         - name: TRANSCRIPTS_ROOT
           value: /state
-        # oc-pod-logs allowlisted ahead of its mount (PR 136): the broker
-        # refuses a tool that is not listed, and the stubs test on main
-        # requires every forwarding bin tool to be listed here. The mount
-        # and the ServiceAccount land in a later pull request, so until
-        # then the tool runs and fails closed on its missing token.
+        # The namespace of this pod, for oc-pod-logs: the wrapper refuses to
+        # run without it, and the fieldRef means no cluster name is hardcoded.
+        - name: POD_NAMESPACE
+          valueFrom:
+            fieldRef:
+              fieldPath: metadata.namespace
+        # oc-pod-logs is a forwarding bin tool, so the broker refuses it
+        # unless it is listed here and the stubs test on main requires
+        # every forwarding bin tool to be listed.
         - name: BROKER_TOOLS
           value: git-credential-broker,github-api,oc-pod-logs
         resources:
@@ -234,6 +242,13 @@ spec:
           readOnly: true
         - name: github-token
           mountPath: /run/secrets/github
+          readOnly: true
+        # The pod-logs ServiceAccount token and the cluster CA, projected by
+        # the kubelet and renewed by it, mounted here only: the session and
+        # transcripts containers never see it, and no app-interface Secret is
+        # involved. oc-pod-logs in the broker is the only reader.
+        - name: pod-logs-token
+          mountPath: /run/secrets/pod-logs
           readOnly: true
       - name: transcripts
         image: ghcr.io/pulp/buzz-transcripts@sha256:68fceb2869c6804ff3899846134e507de47a7fdd9ad90e3382e3b38d4acd320e  # v0.1.4 (8dc80571), registry digest
@@ -315,3 +330,17 @@ spec:
           secretName: github-cos-rh
           optional: true
           defaultMode: 0440
+      # The pod-logs token (PR 136 part B): projected with a one hour expiry
+      # the kubelet renews, plus the cluster CA for TLS verification. Mounted
+      # in the broker container only.
+      - name: pod-logs-token
+        projected:
+          sources:
+          - serviceAccountToken:
+              path: token
+              expirationSeconds: 3600
+          - configMap:
+              name: kube-root-ca.crt
+              items:
+              - key: ca.crt
+                path: ca.crt
