@@ -54,6 +54,95 @@ spec:
         seccompProfile:
           type: RuntimeDefault
       terminationGracePeriodSeconds: 3600
+      # Native sidecar (k8s 1.28+; hcmais01ue1 is OpenShift 5.0): started before
+      # the agent, and on stop terminated only after the agent container has
+      # exited, so the agent keeps its credentials while it finishes an
+      # in-flight turn. broker-server is this container's PID 1 and handles
+      # SIGTERM (the next agent-base rebuild), so it exits instead of ignoring the
+      # signal until the kubelet force-kills it at the end of the 3600s grace
+      # (staff thread 7f0c35c0, 2026-12-26).
+      initContainers:
+      - name: broker
+        restartPolicy: Always
+        image: ghcr.io/pulp/buzz-agent-alcove-dev@sha256:efd0156f6d291a9aa8b17512026c2c7319d40777c1ca4616808e0095743f41e2  # v0.1.9, registry digest
+        imagePullPolicy: IfNotPresent
+        command:
+        - /usr/local/bin/broker-start
+        securityContext:
+          allowPrivilegeEscalation: false
+          capabilities:
+            drop:
+            - ALL
+        env:
+        - name: BROKER_MODE
+          value: '1'
+        - name: AGENT_SLUG
+          value: alcove-dev
+        - name: HOME
+          value: /home/agent
+        # The alarm signs as this pod's agent identity and posts to the bench
+        # channel, mentioning Brian.
+        - name: BUZZ_RELAY_URL
+          value: wss://buzz-rh.bouterse.casa
+        - name: BUZZ_PRIVATE_KEY
+          valueFrom:
+            secretKeyRef:
+              name: agent-alcove-dev
+              key: nsec
+        - name: ALARM_CHANNEL
+          value: 4e4a3cef-bca1-4324-8073-b9b28bc3d194
+        - name: ALARM_MENTION
+          value: 763c87084f3b5afb6c422411601d135c57545bdc14a8d46499c1130c1b5735c1
+        # The state PVC mounted one level under TRANSCRIPTS_ROOT, the layout
+        # the alarm's glob expects: /state/rh/claude/projects/*/*.jsonl.
+        - name: TRANSCRIPTS_ROOT
+          value: /state
+        - name: BROKER_TOOLS
+          value: gh,git-credential-broker,glab,alcove,oc-ro,reach-selftest
+        resources:
+          requests:
+            cpu: 100m
+            memory: 128Mi
+          limits:
+            cpu: 500m
+            memory: 512Mi
+        # broker-server binds 127.0.0.1 only (binding the pod IP would expose
+        # the broker to the cluster network), so an httpGet probe on the pod IP
+        # always gets connection refused and the pod never goes Ready. Probe
+        # from inside the container instead.
+        readinessProbe:
+          exec:
+            command:
+            - python3
+            - -c
+            - 'import sys, urllib.request; sys.exit(0 if urllib.request.urlopen("http://127.0.0.1:8787/healthz", timeout=5).status == 200 else 1)'
+          initialDelaySeconds: 5
+          periodSeconds: 10
+        volumeMounts:
+        - name: state
+          mountPath: /state/rh
+          readOnly: true
+        # The alarm's state (seen offsets and reported value hashes) lives on
+        # the state PVC, so a pod restart does not re-alarm on old
+        # transcripts. subPath rh is the PVC's existing top-level directory
+        # (the same tree mounted read only at /state/rh above), so the
+        # subPath exists before the pod starts; leak-alarm-state.json lands
+        # beside claude/, outside the projects glob the alarm scans.
+        - name: state
+          mountPath: /var/lib/leak-alarm
+          subPath: rh
+        - name: broker-home
+          mountPath: /home/agent
+        - name: agent-secret
+          mountPath: /run/secrets/agent
+          readOnly: true
+        # The hcmais01ue1 read-only ServiceAccount token, read only by the
+        # oc-ro wrapper (pulp-stage-rosa), optional until !224826's Secret
+        # sync lands in the namespace: the pod must not wait FailedMount on
+        # it the way it did on its own identity Secret at launch.
+        - name: hcmais-readonly
+          mountPath: /run/secrets/readonly/pulp-stage-rosa
+          readOnly: true
       containers:
       - name: agent
         # buzz-agent-alcove-dev-v0.1.9, pinned by registry digest like the
@@ -165,86 +254,6 @@ spec:
       # credential (gh and glab are broker stubs; git push asks this sidecar
       # through git-credential-broker). Same image as the session container,
       # broker-start entrypoint, plus the transcript leak alarm.
-      - name: broker
-        image: ghcr.io/pulp/buzz-agent-alcove-dev@sha256:efd0156f6d291a9aa8b17512026c2c7319d40777c1ca4616808e0095743f41e2  # v0.1.9, registry digest
-        imagePullPolicy: IfNotPresent
-        command:
-        - /usr/local/bin/broker-start
-        securityContext:
-          allowPrivilegeEscalation: false
-          capabilities:
-            drop:
-            - ALL
-        env:
-        - name: BROKER_MODE
-          value: '1'
-        - name: AGENT_SLUG
-          value: alcove-dev
-        - name: HOME
-          value: /home/agent
-        # The alarm signs as this pod's agent identity and posts to the bench
-        # channel, mentioning Brian.
-        - name: BUZZ_RELAY_URL
-          value: wss://buzz-rh.bouterse.casa
-        - name: BUZZ_PRIVATE_KEY
-          valueFrom:
-            secretKeyRef:
-              name: agent-alcove-dev
-              key: nsec
-        - name: ALARM_CHANNEL
-          value: 4e4a3cef-bca1-4324-8073-b9b28bc3d194
-        - name: ALARM_MENTION
-          value: 763c87084f3b5afb6c422411601d135c57545bdc14a8d46499c1130c1b5735c1
-        # The state PVC mounted one level under TRANSCRIPTS_ROOT, the layout
-        # the alarm's glob expects: /state/rh/claude/projects/*/*.jsonl.
-        - name: TRANSCRIPTS_ROOT
-          value: /state
-        - name: BROKER_TOOLS
-          value: gh,git-credential-broker,glab,alcove,oc-ro,reach-selftest
-        resources:
-          requests:
-            cpu: 100m
-            memory: 128Mi
-          limits:
-            cpu: 500m
-            memory: 512Mi
-        # broker-server binds 127.0.0.1 only (binding the pod IP would expose
-        # the broker to the cluster network), so an httpGet probe on the pod IP
-        # always gets connection refused and the pod never goes Ready. Probe
-        # from inside the container instead.
-        readinessProbe:
-          exec:
-            command:
-            - python3
-            - -c
-            - 'import sys, urllib.request; sys.exit(0 if urllib.request.urlopen("http://127.0.0.1:8787/healthz", timeout=5).status == 200 else 1)'
-          initialDelaySeconds: 5
-          periodSeconds: 10
-        volumeMounts:
-        - name: state
-          mountPath: /state/rh
-          readOnly: true
-        # The alarm's state (seen offsets and reported value hashes) lives on
-        # the state PVC, so a pod restart does not re-alarm on old
-        # transcripts. subPath rh is the PVC's existing top-level directory
-        # (the same tree mounted read only at /state/rh above), so the
-        # subPath exists before the pod starts; leak-alarm-state.json lands
-        # beside claude/, outside the projects glob the alarm scans.
-        - name: state
-          mountPath: /var/lib/leak-alarm
-          subPath: rh
-        - name: broker-home
-          mountPath: /home/agent
-        - name: agent-secret
-          mountPath: /run/secrets/agent
-          readOnly: true
-        # The hcmais01ue1 read-only ServiceAccount token, read only by the
-        # oc-ro wrapper (pulp-stage-rosa), optional until !224826's Secret
-        # sync lands in the namespace: the pod must not wait FailedMount on
-        # it the way it did on its own identity Secret at launch.
-        - name: hcmais-readonly
-          mountPath: /run/secrets/readonly/pulp-stage-rosa
-          readOnly: true
       - name: transcripts
         image: ghcr.io/pulp/buzz-transcripts@sha256:68fceb2869c6804ff3899846134e507de47a7fdd9ad90e3382e3b38d4acd320e  # v0.1.4 (8dc80571), registry digest
         imagePullPolicy: IfNotPresent
