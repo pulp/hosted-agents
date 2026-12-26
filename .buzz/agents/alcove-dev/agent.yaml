@@ -17,8 +17,17 @@ session_policy: thread
 effort: medium
 model: opus
 relay: wss://buzz-rh.bouterse.casa
-# Release and promotion work wants a timely look at CI and MR state.
-heartbeat_interval: 3600
+# The gate model (Brian's decision, staff 3b66fbde, 2026-12-23): the tick is
+# every few minutes, but bin/alcove-gate (heartbeat_gate, in the image) runs
+# before each beat and exits silent unless something changed (goal issues and
+# comments, PR checks and reviews, release runs, the promotion MR, staging
+# pods, an approver post in #alcove-bench, or a stalled approved goal), so a
+# quiet hour costs no model call and a change is seen within minutes.
+# Merge only together with the deployment digest pin for the image that ships
+# alcove-gate (PR 97): a pod whose image lacks the binary would wake with a
+# gate failure brief on every tick.
+heartbeat_interval: 300
+heartbeat_gate: alcove-gate
 respond_to: allowlist
 # Minted by Brian's Claude 2026-12-19 (staff thread fdb6c70b, event 26757913);
 # cos-rh holds the signed NIP-OA tag and the kind:30177 record.
