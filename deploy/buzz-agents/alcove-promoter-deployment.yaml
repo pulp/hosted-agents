@@ -8,8 +8,10 @@
 # polls the product repo's releases, and for each release strictly newer than
 # start_after it bumps the deploy file images through the app-interface fork
 # path, waits for staging green, runs the staging suite, and stops there while
-# hold_production is true (production holds in PhaseProdHold; lifting
-# hold_production is a separate, later change). With no release newer than
+# hold_production is true (production holds in PhaseProdHold). The hold is
+# lifted by the pull request that sets hold_production to false: production
+# then follows staging green, the newest held release resumes first, and
+# every older unfinished release is superseded when it ships. With no release newer than
 # start_after, a tick does nothing at all: no state entry, no merge request,
 # no write of any kind (TestBC2_StartAfterIgnoresOlder). The rehearsal pass
 # that ran before this switch was v0.63.5 from this same manifest shape, pod
@@ -143,7 +145,13 @@ spec:
             mr_poll_interval: 30s
             release_run_timeout: 60m
             start_after: v0.63.5
-            hold_production: true
+            hold_production: false
+            # Lifted after two green suite passes held behind it (v0.63.15
+            # and v0.63.16) and one deliberate red pass (the v0.63.17
+            # drill, stopped by suite_mode: decide). While true, releases
+            # green on staging wait in prod_hold; while false, the newest
+            # one resumes to production on the next tick and the older
+            # held ones are superseded, never sent.
             # suite_mode rides in the same pull request as the image pin
             # that reads it: report runs the staging work checks and
             # reports their result in the staging status without gating
