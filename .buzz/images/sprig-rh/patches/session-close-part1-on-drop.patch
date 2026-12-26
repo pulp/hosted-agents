@@ -1,4 +1,4 @@
-From 7369bcb3a7cf920f93ef79bf66bfca8fe0a47a21 Mon Sep 17 00:00:00 2001
+From 46371e37743eb8942669cd4c058540939b3f7c71 Mon Sep 17 00:00:00 2001
 From: "cos-rh (AI agent)" <cos-rh@agents.pulpproject.org>
 Date: Sat, 26 Dec 2026 22:11:34 +0000
 Subject: [PATCH] feat(buzz-acp): close dropped provider sessions with
@@ -37,12 +37,12 @@ Guards:
 
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
 ---
- crates/buzz-acp/src/lib.rs  |  18 +-
- crates/buzz-acp/src/pool.rs | 352 +++++++++++++++++++++++++++++++++++-
- 2 files changed, 356 insertions(+), 14 deletions(-)
+ crates/buzz-acp/src/lib.rs  |  52 +++--
+ crates/buzz-acp/src/pool.rs | 423 +++++++++++++++++++++++++++++++++++-
+ 2 files changed, 443 insertions(+), 32 deletions(-)
 
 diff --git a/crates/buzz-acp/src/lib.rs b/crates/buzz-acp/src/lib.rs
-index 68b27a34..1adb6c97 100644
+index 68b27a34..aa4c6b2b 100644
 --- a/crates/buzz-acp/src/lib.rs
 +++ b/crates/buzz-acp/src/lib.rs
 @@ -3539,7 +3539,9 @@ async fn run_harness(
@@ -76,6 +76,24 @@ index 68b27a34..1adb6c97 100644
                                  tracing::info!(agent = rr.index, "respawn complete");
                              }
                              Err(e) => {
+@@ -4052,7 +4058,7 @@ async fn run_harness(
+                     &mut respawn_tasks,
+                     observer.clone(),
+                     Some(&ctx.rest_client),
+-                ) == LoopAction::Exit
++                ).await == LoopAction::Exit
+                 {
+                     break;
+                 }
+@@ -5289,7 +5295,7 @@ fn spawn_failure_notice(
+ }
+ 
+ #[allow(clippy::too_many_arguments)]
+-fn handle_prompt_result(
++async fn handle_prompt_result(
+     pool: &mut AgentPool,
+     queue: &mut EventQueue,
+     config: &Config,
 @@ -5530,7 +5536,7 @@ fn handle_prompt_result(
                  outcome = outcome_label,
                  "agent_returned"
@@ -112,8 +130,143 @@ index 68b27a34..1adb6c97 100644
              }
          }
      }
+@@ -11593,7 +11599,7 @@ mod error_outcome_emission_tests {
+             &mut respawn_tasks,
+             None,
+             None,
+-        );
++        ).await;
+ 
+         let returned = pool.agents_mut()[0].as_ref().expect("returned agent");
+         assert!(
+@@ -11673,7 +11679,7 @@ mod error_outcome_emission_tests {
+             &mut respawn_tasks,
+             None,
+             None,
+-        );
++        ).await;
+ 
+         let returned = pool.agents_mut()[0].as_ref().expect("returned agent");
+         assert!(
+@@ -11794,7 +11800,7 @@ mod error_outcome_emission_tests {
+             &mut respawn_tasks,
+             None,
+             None,
+-        );
++        ).await;
+ 
+         let returned = pool.agents_mut()[0].as_ref().expect("returned agent");
+         assert!(!returned
+@@ -11863,7 +11869,7 @@ mod error_outcome_emission_tests {
+             &mut respawn_tasks,
+             Some(observer.clone()),
+             None,
+-        );
++        ).await;
+ 
+         let turn_errors: Vec<_> = observer
+             .snapshot()
+@@ -12132,7 +12138,7 @@ mod error_outcome_emission_tests {
+                 &mut respawn_tasks,
+                 Some(observer.clone()),
+                 None,
+-            );
++            ).await;
+             let events = observer.snapshot();
+             let turn_error = events.iter().find(|e| e.kind == "turn_error").unwrap();
+             assert_eq!(
+@@ -12227,7 +12233,7 @@ mod error_outcome_emission_tests {
+                 &mut respawn_tasks,
+                 None,
+                 None,
+-            );
++            ).await;
+             (
+                 queue.pending_channels(),
+                 queue.queued_event_count(channel_id),
+@@ -12336,7 +12342,7 @@ mod error_outcome_emission_tests {
+                 &mut respawn_tasks,
+                 None,
+                 None,
+-            );
++            ).await;
+             (
+                 queue.pending_channels(),
+                 queue.queued_event_count(channel_id),
+@@ -12431,7 +12437,7 @@ mod error_outcome_emission_tests {
+             &mut respawn_tasks,
+             Some(observer.clone()),
+             None,
+-        );
++        ).await;
+ 
+         let events = observer.snapshot();
+         let turn_error = events
+@@ -12528,7 +12534,7 @@ mod error_outcome_emission_tests {
+             &mut respawn_tasks,
+             Some(observer.clone()),
+             None,
+-        );
++        ).await;
+ 
+         let events = observer.snapshot();
+         let turn_error = events
+@@ -12649,7 +12655,7 @@ mod error_outcome_emission_tests {
+             &mut respawn_tasks,
+             Some(observer.clone()),
+             None,
+-        );
++        ).await;
+ 
+         // Batch preserved as a cancelled merge, not dead-lettered — same
+         // treatment as a normal `Cancelled` outcome. `handle_prompt_result`
+@@ -12785,7 +12791,7 @@ mod error_outcome_emission_tests {
+             &mut respawn_tasks,
+             Some(observer.clone()),
+             None,
+-        );
++        ).await;
+ 
+         // No batch to merge — the queue has nothing pending for any channel.
+         assert_eq!(
+@@ -12916,7 +12922,7 @@ mod error_outcome_emission_tests {
+                 &mut respawn_tasks,
+                 None,
+                 None,
+-            ),
++            ).await,
+             LoopAction::Continue
+         ));
+ 
+@@ -13068,7 +13074,7 @@ mod error_outcome_emission_tests {
+             &mut respawn_tasks,
+             None,
+             None,
+-        );
++        ).await;
+ 
+         // The batch must not be requeued: pending_channels returns 0.
+         assert_eq!(
+@@ -13176,7 +13182,7 @@ mod error_outcome_emission_tests {
+             &mut respawn_tasks,
+             Some(observer.clone()),
+             Some(&rest),
+-        );
++        ).await;
+ 
+         // The batch must not be requeued: pending_channels returns 0.
+         assert_eq!(
+@@ -13447,7 +13453,7 @@ mod error_outcome_emission_tests {
+             &mut respawn_tasks,
+             None,
+             None,
+-        );
++        ).await;
+ 
+         // Non-auth application error: batch IS requeued (first attempt, retry budget > 0).
+         assert_eq!(
 diff --git a/crates/buzz-acp/src/pool.rs b/crates/buzz-acp/src/pool.rs
-index 7a7e3229..fdb9cd14 100644
+index 7a7e3229..2bee8e63 100644
 --- a/crates/buzz-acp/src/pool.rs
 +++ b/crates/buzz-acp/src/pool.rs
 @@ -157,6 +157,16 @@ pub struct SessionState {
@@ -188,14 +341,15 @@ index 7a7e3229..fdb9cd14 100644
          self.heartbeat_turn_count = 0;
          self.heartbeat_standing_context_sent = false;
          self.core_sections.clear();
-@@ -260,6 +286,55 @@ impl SessionState {
+@@ -260,6 +286,74 @@ impl SessionState {
      }
  }
  
 +/// Bound for a best-effort `session/close` sent to an idle or returning
-+/// worker: generous for a healthy adapter (the teardown is local work), short
-+/// enough that a wedged adapter cannot stall the main loop for long.
-+pub(crate) const SESSION_CLOSE_TIMEOUT: Duration = Duration::from_secs(10);
++/// worker. Closes run in the main loop, serially, so the bound is what a
++/// single hung adapter can stall message handling by: one bound per adapter
++/// per round, not per queued close (a timeout drops the rest of the list).
++pub(crate) const SESSION_CLOSE_TIMEOUT: Duration = Duration::from_secs(2);
 +
 +/// Drain `pending_closes` on one agent, sending a bounded, best-effort
 +/// `session/close` per dropped provider session. Called only where the worker
@@ -210,6 +364,12 @@ index 7a7e3229..fdb9cd14 100644
 +}
 +
 +/// Test-visible core of [`close_dropped_sessions`] with an injected bound.
++///
++/// A timeout is the adapter hanging, not one bad session: after the first
++/// timeout the rest of this agent's list is dropped for the round (logged
++/// with the count) so a wedged adapter costs the main loop one bound, never
++/// one bound per queued close. Non-timeout errors (agent exited, IO) do not
++/// trip the early drop — each is logged and the round continues.
 +pub(crate) async fn close_dropped_sessions_bounded(agent: &mut OwnedAgent, timeout: Duration) {
 +    let pending = std::mem::take(&mut agent.state.pending_closes);
 +    if pending.is_empty() {
@@ -223,7 +383,8 @@ index 7a7e3229..fdb9cd14 100644
 +        );
 +        return;
 +    }
-+    for sid in pending {
++    let total = pending.len();
++    for (i, sid) in pending.into_iter().enumerate() {
 +        match agent.acp.session_close(&sid, timeout).await {
 +            Ok(()) => tracing::info!(
 +                target: "pool::session",
@@ -231,6 +392,17 @@ index 7a7e3229..fdb9cd14 100644
 +                session = %sid,
 +                "session/close ok — provider session freed"
 +            ),
++            Err(AcpError::Timeout(d)) => {
++                let dropped = total - i - 1;
++                tracing::warn!(
++                    target: "pool::session",
++                    agent = agent.index,
++                    session = %sid,
++                    dropped,
++                    "session/close timed out after {d:?} — adapter is hung; dropping {dropped} further queued closes this round"
++                );
++                return;
++            }
 +            Err(e) => tracing::warn!(
 +                target: "pool::session",
 +                agent = agent.index,
@@ -244,10 +416,11 @@ index 7a7e3229..fdb9cd14 100644
  /// An agent with its session state, owned by the pool or a running task.
  pub struct OwnedAgent {
      pub index: usize,
-@@ -1077,7 +1152,13 @@ impl AgentPool {
+@@ -1076,8 +1170,13 @@ impl AgentPool {
+         idx.map(|i| self.agents[i].take().unwrap())
      }
  
-     /// Return an agent to its slot after a task completes.
+-    /// Return an agent to its slot after a task completes.
 -    pub fn return_agent(&mut self, mut agent: OwnedAgent) {
 +    /// Return an agent to its slot after a task completes. Stale sessions
 +    /// (ownership changed while the worker was checked out) are invalidated
@@ -259,7 +432,7 @@ index 7a7e3229..fdb9cd14 100644
          let stale_scopes: Vec<SessionScope> = agent
              .state
              .sessions
-@@ -1099,6 +1180,7 @@ impl AgentPool {
+@@ -1099,6 +1198,7 @@ impl AgentPool {
              .scope_owner_generations
              .retain(|scope, _| live_scopes.contains(scope));
          let idx = agent.index;
@@ -267,14 +440,15 @@ index 7a7e3229..fdb9cd14 100644
          if self.agents[idx].is_some() {
              // This is a bug: two tasks returned the same agent index. Log it
              // loudly so it shows up in production logs, then overwrite — the
-@@ -1117,6 +1199,22 @@ impl AgentPool {
+@@ -1117,6 +1217,23 @@ impl AgentPool {
          self.agents.iter().any(|slot| slot.is_some())
      }
  
 +    /// Close provider sessions queued by invalidates that ran against workers
 +    /// sitting idle in their slots (`!rotate`, channel-removal invalidation).
 +    /// Awaited from the main loop, where blocking is bounded by
-+    /// [`SESSION_CLOSE_TIMEOUT`] per queued close and no dispatch can
++    /// [`SESSION_CLOSE_TIMEOUT`] per agent per round (a timeout drops that
++    /// agent's remaining closes) and no dispatch can
 +    /// interleave: each worker stays in its slot and becomes claimable again
 +    /// as soon as its outbox is empty. The harness maps were updated before
 +    /// the close was sent, so a message arriving meanwhile dispatches to a
@@ -290,7 +464,7 @@ index 7a7e3229..fdb9cd14 100644
      /// Confirm that pending work for `scope` successfully claimed a worker.
      ///
      /// In particular, an expired busy-owner hold must not be consumed until
-@@ -8650,6 +8748,244 @@ printf '%s\n' '{{"jsonrpc":"2.0","id":0,"result":{{"stopReason":"end_turn"}}}}'"
+@@ -8650,6 +8767,294 @@ printf '%s\n' '{{"jsonrpc":"2.0","id":0,"result":{{"stopReason":"end_turn"}}}}'"
          );
      }
  
@@ -516,6 +690,56 @@ index 7a7e3229..fdb9cd14 100644
 +    }
 +
 +    #[tokio::test]
++    async fn close_dropped_sessions_hung_adapter_costs_one_bound_per_round() {
++        // Requirement: a hung adapter with several pending closes holds the
++        // main loop for one bound only — the first timeout drops the rest of
++        // the list for the round instead of paying the bound per session.
++        let acp = AcpClient::spawn(
++            "bash",
++            &["-c".into(), "read -r _line; sleep 30".into()],
++            &[],
++            false,
++        )
++        .await
++        .expect("spawn hung agent");
++        let mut agent = OwnedAgent {
++            index: 0,
++            acp,
++            state: SessionState::default(),
++            model_capabilities: None,
++            desired_model: None,
++            model_overridden: false,
++            desired_model_request_id: None,
++            desired_model_pending_ack: false,
++            startup_effort: None,
++            agent_name: "hung-close-test".into(),
++            goose_system_prompt_supported: None,
++            protocol_version: 2,
++        };
++        agent.acp.set_session_close_supported(true);
++        for i in 0..5 {
++            agent
++                .state
++                .pending_closes
++                .push(format!("leaking-sess-{i}"));
++        }
++        let bound = Duration::from_millis(200);
++        let started = std::time::Instant::now();
++        close_dropped_sessions_bounded(&mut agent, bound).await;
++        let elapsed = started.elapsed();
++        // One bound per round: at most one timeout is paid (plus scheduling
++        // slack), never one per queued close (which would be ~5 * bound).
++        assert!(
++            elapsed < bound * 2,
++            "one hung adapter must cost one bound, took {elapsed:?}"
++        );
++        assert!(
++            agent.state.pending_closes.is_empty(),
++            "the outbox must drain even when the round was cut short"
++        );
++    }
++
++    #[tokio::test]
 +    async fn close_dropped_sessions_skips_unsupported_adapter() {
 +        // An adapter that did not advertise session/close gets no request: the
 +        // outbox drains silently instead of erroring per session.
@@ -535,7 +759,7 @@ index 7a7e3229..fdb9cd14 100644
      /// Insert a `task_map` entry so `agent_index` reads as checked-out (busy)
      /// for the busy-owner predicate, mirroring an in-flight prompt task without
      /// spawning a real one. `busy_scope` is the turn the worker is running.
-@@ -8966,10 +9302,10 @@ printf '%s\n' '{{"jsonrpc":"2.0","id":0,"result":{{"stopReason":"end_turn"}}}}'"
+@@ -8966,10 +9371,10 @@ printf '%s\n' '{{"jsonrpc":"2.0","id":0,"result":{{"stopReason":"end_turn"}}}}'"
  
          // Both turns return. Slot order must not make worker 0's old provider
          // context claimable after worker 1 became the authoritative owner.

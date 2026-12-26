@@ -1,4 +1,4 @@
-From 2ad85b81b146ac2ad23084a273672cd79ef3f5ba Mon Sep 17 00:00:00 2001
+From 47e36b8ac08c8b2a3f42edaf5d063b139d14b634 Mon Sep 17 00:00:00 2001
 From: "cos-rh (AI agent)" <cos-rh@agents.pulpproject.org>
 Date: Sat, 26 Dec 2026 22:16:22 +0000
 Subject: [PATCH] buzz-acp: close idle thread sessions on a TTL
@@ -14,9 +14,9 @@ conversation scopes, and unstamped sessions are never reaped.
 Co-Authored-By: Claude Code <noreply@anthropic.com>
 ---
  crates/buzz-acp/src/config.rs |  12 ++
- crates/buzz-acp/src/lib.rs    |  46 ++++++
- crates/buzz-acp/src/pool.rs   | 303 ++++++++++++++++++++++++++++++++++
- 3 files changed, 361 insertions(+)
+ crates/buzz-acp/src/lib.rs    |  46 +++++
+ crates/buzz-acp/src/pool.rs   | 310 ++++++++++++++++++++++++++++++++++
+ 3 files changed, 368 insertions(+)
 
 diff --git a/crates/buzz-acp/src/config.rs b/crates/buzz-acp/src/config.rs
 index 2330f479..029936bb 100644
@@ -63,7 +63,7 @@ index 2330f479..029936bb 100644
              typing_enabled: true,
              memory_enabled: true,
 diff --git a/crates/buzz-acp/src/lib.rs b/crates/buzz-acp/src/lib.rs
-index 1adb6c97..5a7d6adc 100644
+index aa4c6b2b..2221cf99 100644
 --- a/crates/buzz-acp/src/lib.rs
 +++ b/crates/buzz-acp/src/lib.rs
 @@ -3157,6 +3157,22 @@ async fn run_harness(
@@ -127,7 +127,7 @@ index 1adb6c97..5a7d6adc 100644
                      match heartbeat.as_mut() {
                          Some(hb) => hb.tick().await,
 diff --git a/crates/buzz-acp/src/pool.rs b/crates/buzz-acp/src/pool.rs
-index fdb9cd14..cb53c6ca 100644
+index 2bee8e63..70494e48 100644
 --- a/crates/buzz-acp/src/pool.rs
 +++ b/crates/buzz-acp/src/pool.rs
 @@ -157,6 +157,10 @@ pub struct SessionState {
@@ -157,7 +157,7 @@ index fdb9cd14..cb53c6ca 100644
      }
  
      pub(crate) fn mark_scope_delivery_success(
-@@ -1215,6 +1221,98 @@ impl AgentPool {
+@@ -1234,6 +1240,98 @@ impl AgentPool {
          }
      }
  
@@ -256,7 +256,7 @@ index fdb9cd14..cb53c6ca 100644
      /// Confirm that pending work for `scope` successfully claimed a worker.
      ///
      /// In particular, an expired busy-owner hold must not be consumed until
-@@ -2803,6 +2901,9 @@ pub async fn run_prompt_task(
+@@ -2822,6 +2920,9 @@ pub async fn run_prompt_task(
                              scope.telemetry_label()
                          );
                          agent.state.sessions.insert(scope.clone(), sid.clone());
@@ -266,22 +266,34 @@ index fdb9cd14..cb53c6ca 100644
                          agent
                              .state
                              .deliveries
-@@ -3502,6 +3603,14 @@ pub async fn run_prompt_task(
+@@ -3516,11 +3617,26 @@ pub async fn run_prompt_task(
+         }
+     };
+ 
++    // A finished turn marks the thread active for the idle reaper, a failed
++    // one as much as a successful one. Stamped here (not at dispatch) so the
++    // age counts from the end of work: without the failed-turn stamp, a long
++    // turn that ends in an error keeps its previous stamp and the reaper can
++    // kill the session a minute later, discarding work the retry just did.
++    // Arms that invalidate the session below drop the stamp with it, which is
++    // correct: a dead session is never reaped, only replaced.
++    if let PromptSource::Channel(scope) = &source {
++        agent
++            .state
++            .last_activity
++            .insert(scope.clone(), tokio::time::Instant::now());
++    }
++
+     match prompt_result {
+         Ok(stop_reason) => {
              log_stop_reason(&source, &stop_reason);
  
              if let PromptSource::Channel(scope) = &source {
-+                // A completed turn marks the thread active for the idle
-+                // reaper. Stamped here (not at dispatch) so the age counts
-+                // from the end of work, and only on Ok: a failed turn
-+                // retries sooner than any sane TTL anyway.
-+                agent
-+                    .state
-+                    .last_activity
-+                    .insert(scope.clone(), tokio::time::Instant::now());
++                // Stamped above, for every outcome.
                  let standing_sent = !agent.has_system_prompt_support();
                  record_scope_delivery_success(
                      &mut agent,
-@@ -8986,6 +9095,200 @@ printf '%s\n' '{{"jsonrpc":"2.0","id":0,"result":{{"stopReason":"end_turn"}}}}'"
+@@ -9055,6 +9171,200 @@ printf '%s\n' '{{"jsonrpc":"2.0","id":0,"result":{{"stopReason":"end_turn"}}}}'"
          assert!(agent.state.pending_closes.is_empty());
      }
  
