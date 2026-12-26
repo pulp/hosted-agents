@@ -24,6 +24,12 @@
 # "message" fields, never a header; a transport error reports curl's exit code and
 # message (the URL it names carries no credential).
 #
+# A bare query with no _index term before its first pipe is scoped to _index=* by the
+# tool (bench thread 2cbf1976, 2026-12-26: an unscoped job is created but Sumo reports
+# its own job id invalid on every status read, at any window, while any _index= term,
+# _index=* included, routes the job properly). Write an _index=... term yourself to
+# narrow the search; the tool only fills in the missing all-partition scope.
+#
 #   sumo-search --print-cred-sha256
 #
 # One-time comparison aid (Brian's Claude, staff 57b48b43, 2026-12-25): print the
@@ -117,6 +123,14 @@ to_ms_v=$(to_ms "$to_arg") || exit 2
 if [ "$print_sha" -eq 0 ]; then
   query="$(cat)"
   [ -n "${query//[[:space:]]/}" ] || die "no query on stdin"
+  # Scope a bare query to all partitions: without an _index term before the first pipe,
+  # Sumo creates the job but never registers it, and every status read returns 404
+  # searchjob.jobid.invalid (bench thread 2cbf1976, 2026-12-26; _index= queries, _index=*
+  # included, all register and read fine, at any window).
+  case "${query%%|*}" in
+    *_index=*) : ;;
+    *) query="_index=* ${query}" ;;
+  esac
 fi
 
 endpoint=$(read_secret SUMO_API_URL) || exit 3

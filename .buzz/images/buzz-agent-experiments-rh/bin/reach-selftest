@@ -76,8 +76,6 @@ sec_present() {
   [ -s "$SEC/$1" ] && echo yes || echo no
 }
 
-echo "building reach-selftest table" >&2
-
 # --- Jira (redhat.atlassian.net, Atlassian MCP, jira-selftest) ---------------
 jira_cred="no"
 { [ "$(sec_present atlassian-token)" = yes ] && [ "$(sec_present JIRA_USERNAME)" = yes ]; } && jira_cred=yes

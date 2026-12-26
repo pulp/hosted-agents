@@ -75,8 +75,6 @@ sec_present() {
   [ -s "$SEC/$1" ] && echo yes || echo no
 }
 
-echo "building reach-selftest table" >&2
-
 # --- Alcove staging Bridge (alcove CLI, personal API token) -------------------
 # alcove holds ALCOVE_URL/ALCOVE_USER/ALCOVE_TOKEN itself, pins the Bridge and
 # sends the token only there; agents list is a read, allowed by alcove-run-guard.
