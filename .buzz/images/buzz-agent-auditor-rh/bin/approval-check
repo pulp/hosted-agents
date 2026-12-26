@@ -684,52 +684,73 @@ def above(org, role):
 
 ORG_DEFAULT = ".buzz/config/org-chart.yaml"
 ROSTER_PATH = ".buzz/config/merge-bot/roster.yaml"
-_judged = {}  # sha -> (types, org, logins, why): the parent's config, read once per commit
+_judged = {}  # sha -> (types, org, logins, why, broken): the parent's config, read once per commit
 
 
 def judge_config(sha):
-    """(types, org, logins, None) at the commit's first parent, or (None, None, None, why) when the
-    merge-bot config is not all readable there. The same change-types.yaml, roster.yaml and org
-    chart merge-bot-rh decided with, read at the same tree, so the judge and the bot cannot drift
-    apart; a commit cannot approve itself by editing them, and an instance without the config keeps
-    the legacy baked-list judge."""
+    """(types, org, logins, why, broken) at the commit's first parent: the same change-types.yaml,
+    roster.yaml and org chart merge-bot-rh decided with, read at the same tree, so the judge and the
+    bot cannot drift apart and a commit cannot approve itself by editing them. The three files all
+    absent at the parent means there is no typed table there, so the caller keeps the legacy
+    baked-list judge (old commits, an instance without the repo config). A file present at the
+    parent but not the shape the parser knows is broken=True with why naming it: the old list knows
+    nothing about types, so it must never quietly pass a deploy or promoter change on a day somebody
+    adds a key to the config; the commit is UNKNOWN instead (Brian's Claude's review of 2026-12-26,
+    staff 77be74e2)."""
     if sha in _judged:
         return _judged[sha]
-    out = (None, None, None, None)
+    out = (None, None, None, None, False)
     parents = git("show", "-s", "--format=%P", sha).split()
     if not parents:
-        _judged[sha] = (*out[:3], "the commit has no parent, so the config the bot decided with is not readable")
+        _judged[sha] = (*out[:3], "the commit has no parent, so the config the bot decided with is not readable", False)
         return _judged[sha]
     t = soft_git("show", f"{parents[0]}:{TYPES_PATH}")
     r = soft_git("show", f"{parents[0]}:{ROSTER_PATH}")
     types = parse_change_types(t) if t is not None else None
     roster = parse_roster(r) if r is not None else None
-    if types is None or roster is None:
-        _judged[sha] = (*out[:3], f"{TYPES_PATH} and {ROSTER_PATH} are not both readable at the commit's parent "
-                                  "(what main held when the bot decided)")
+    broken = None
+    if t is not None and types is None:
+        broken = TYPES_PATH
+    elif r is not None and roster is None:
+        broken = ROSTER_PATH
+    if broken:
+        _judged[sha] = (None, None, None, f"{broken} is present at the commit's parent but not the shape the parser "
+                          "knows, so this commit's change type and who may sign it cannot be read", True)
+        return _judged[sha]
+    if t is None or r is None:
+        _judged[sha] = out  # a table file absent: no typed table, the legacy judge applies
         return _judged[sha]
     o = soft_git("show", f"{parents[0]}:{roster['org_chart'] or ORG_DEFAULT}")
     org = parse_org(o) if o is not None else None
     if org is None:
-        _judged[sha] = (*out[:3], f"the org chart ({roster['org_chart'] or ORG_DEFAULT}) is not readable at the "
-                                  "commit's parent")
+        if o is not None:
+            _judged[sha] = (None, None, None, f"the org chart ({roster['org_chart'] or ORG_DEFAULT}) is present at "
+                              "the commit's parent but not the shape the parser knows, so who may sign this commit "
+                              "cannot be read", True)
+        else:
+            _judged[sha] = out
         return _judged[sha]
     logins = {**org["logins"], **roster["login_roles"]}
-    _judged[sha] = (types, org, logins, None)
+    _judged[sha] = (types, org, logins, None, False)
     return _judged[sha]
 
 
 def typed_review(sha, subject, review_ids, commit_time):
     """(status, why, landed event id) judging sha's review events per change type, or (None, why,
-    None) when the merge-bot config does not judge this commit (the legacy path applies). Mirrors
+    None) when the merge-bot config does not judge this commit because the table files are absent
+    at its parent (the legacy path applies); UNKNOWN when a table file is present at the parent
+    but not the shape the parser knows, so the commit's type and who may sign it cannot be read.
+    Mirrors
     merge_bot_rh.decide: every changed file takes the first type whose paths match; a type is
     satisfied by a review line from a role it names, never the author's own role and never one that
     reports to the author; a count type needs that many distinct roles with one from one_of. The
     author's role in a type's auto or author_alone list needs no line for that type, but a landing
     with no valid review event at all is still BAD: line-less merges prove themselves through the
     bot's auto line below, never through a typed pass here."""
-    types, org, logins, why_cfg = judge_config(sha)
+    types, org, logins, why_cfg, broken = judge_config(sha)
     if types is None:
+        if broken:
+            return "UNKNOWN", why_cfg, None
         return None, why_cfg, None
     files = [f for f in git("diff-tree", "--no-commit-id", "--name-only", "-r", sha).splitlines() if f]
     if not files:
@@ -832,11 +853,16 @@ def check_auto_none(sha):
     if not files:
         return "bad", "no file changes"
     # With the merge-bot config readable at the parent, the login to role map comes from the roster
-    # and the org chart, the same source the bot reads; AUTO_LOGIN_ROLES is the fallback for
-    # instances and old commits without it.
-    types, _org, logins, _why = judge_config(sha)
+    # and the org chart, the same source the bot reads. A table file present at the parent but not
+    # the shape the parser knows makes the commit UNKNOWN, naming the file, never the old
+    # AUTO_LOGIN_ROLES list, which knows nothing about types. AUTO_LOGIN_ROLES stays the fallback
+    # only when the table files are absent at the parent (old commits, an instance without the
+    # repo config).
+    types, _org, logins, why_cfg, broken = judge_config(sha)
     if types is not None:
         login_roles, role_map_name = logins, "the roster"
+    elif broken:
+        return "unknown", why_cfg
     else:
         if not AUTO_LOGIN_ROLES:
             return "bad", "no AUTO_LOGIN_ROLES set and no roster at the parent, so the auto line counts nowhere"

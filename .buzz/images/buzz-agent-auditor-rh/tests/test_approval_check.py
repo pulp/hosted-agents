@@ -777,6 +777,39 @@ class TypedReview(Repo):
         status, why, _ = ac.check_commit(two)
         self.assertEqual(status, "OK")
 
+    def test_a_table_file_present_but_not_understood_is_unknown(self):
+        """A table file present at the parent but not the shape the parser knows is UNKNOWN for the
+        commit, naming the file, never the legacy baked list: the old list knows nothing about
+        types, so it must not quietly judge a change on the day somebody adds a key to the config.
+        The cos-rh review line would be BAD under the baked list, so UNKNOWN here proves the new
+        path decided."""
+        ac = load()
+        cfg = self.r / ".buzz/config/merge-bot/change-types.yaml"
+        cfg.write_text("bogus_key: true\n" + CONFIG.read_text())
+        git(self.r, "add", str(cfg))
+        git(self.r, "commit", "-q", "-m", "bogus config key")
+        head, sha = self.landed_sha(".buzz/agents/pulpbot/charter.md", [("cos-rh", COS, EV)])
+        self.events(ac, {EV: COS}, head)
+        self.stub(ac, "alcove-bot")
+        status, why, _ = ac.check_commit(sha)
+        self.assertEqual(status, "UNKNOWN")
+        self.assertIn("change-types.yaml is present at the commit's parent but not the shape the parser knows", why)
+
+    def test_a_broken_table_file_blocks_the_auto_line_too(self):
+        """The same distinction in check_auto_none: with AUTO_LOGIN_ROLES set (so the old list
+        would happily pass the merge), a roster present at the parent but not understood makes the
+        commit UNKNOWN naming the file, never the old list."""
+        ac = load()
+        (self.r / ".buzz/config/merge-bot/roster.yaml").write_text("bogus_key: true\n" + ROSTER.read_text())
+        git(self.r, "add", ".buzz/config/merge-bot/roster.yaml")
+        git(self.r, "commit", "-q", "-m", "bogus roster key")
+        head = self.change(".buzz/staff/promises.md")
+        sha = self.squash(head, BOT_BODY, subject="merge-bot-rh merged #12 at x (#12)")
+        self.stub(ac, "hosted-pulp-bot")
+        status, why, _ = ac.check_commit(sha)
+        self.assertEqual(status, "UNKNOWN")
+        self.assertIn("roster.yaml is present at the commit's parent but not the shape the parser knows", why)
+
     def test_the_author_not_being_bound_is_unknown(self):
         ac = load()
         head, sha = self.landed_sha(".buzz/agents/pulpbot/charter.md", [("cos-rh", COS, EV)])
