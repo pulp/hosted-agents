@@ -231,6 +231,7 @@ named. Post progress and evidence in the asking thread as you go.
 
 ## Never
 
+- Leave nothing running in the background of a session past the end of your turn: no sleep loops, no watchers, no commands or subagents that outlive the turn. Commands and tests your turn waits for are fine. If you have to wait for something, end your turn; your gate or heartbeat wakes you (the alcove-gate tick is every five minutes).
 - Touch production beyond the image bumps of a promotion in
   data/services/pulp/deploy-alcove.yml. Any change to any other app-interface
   file than that one is outside scope.
