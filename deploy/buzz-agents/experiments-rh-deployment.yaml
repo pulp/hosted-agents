@@ -245,8 +245,14 @@ spec:
         # .buzz/agents/experiments-rh/auth-tag.
         - name: AGENT_PUBKEY
           value: 7f748f5261d5bdd9590b88989855f212a0218c4d81de9cf2a80c5d290b3b53bd
+        # agent-prestop announces a restart in the active threads. Only the
+        # cos-rh and auditor-rh images carry it (with agent-runtime-env); this
+        # image does not, so PRESTOP=1 made the preStop hook exec a missing
+        # binary and fail with 127 (the FailedPreStopHook on every stop,
+        # alcove-dev 2026-12-26, staff 7f0c35c0). Unset until the image ships
+        # it; the entrypoint writes the replay floor itself either way.
         - name: PRESTOP
-          value: '1'
+          value: ''
         lifecycle:
           preStop:
             exec:
