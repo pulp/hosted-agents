@@ -82,6 +82,8 @@ def session_violations(path):
         return slug, [f"{name}: no container named 'agent'"]
     out = container_violations(session, "session")
     for init in template.get("initContainers", []):
+        if init.get("name") == "broker":
+            continue  # the broker holds the credentials by design; its mounts are the point
         out += container_violations(init, f"init container {init['name']}")
     return slug, out
 
@@ -127,7 +129,11 @@ def broker_violations(path):
     stubs = image_stubs(slug)
     if not stubs:
         return slug, []
-    containers = [c.get("name") for c in doc["spec"]["template"]["spec"].get("containers", [])]
+    # The broker may be a plain container or a native sidecar in initContainers
+    # (it starts before the agent either way, so the stubs are always served).
+    spec = doc["spec"]["template"]["spec"]
+    containers = [c.get("name") for c in
+                  spec.get("containers", []) + spec.get("initContainers", [])]
     if "broker" not in containers:
         return slug, [f"{name}: the image ships broker stubs ({', '.join(stubs)}) "
                       f"but the pod has no broker container to serve them"]

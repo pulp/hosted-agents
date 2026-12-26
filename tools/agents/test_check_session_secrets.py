@@ -197,6 +197,22 @@ class SessionSecretFree(unittest.TestCase):
 """)
         self.assertEqual(violations, [])
 
+    def test_broker_init_container_mounts_are_not_checked(self):
+        # As a native sidecar the broker lives in initContainers; it holds the
+        # credentials by design, so its mounts are not a session violation.
+        violations = self.check(SESSION_ENV_PAIR + """      initContainers:
+      - name: broker
+        restartPolicy: Always
+        volumeMounts:
+        - name: agent-secret
+          mountPath: /run/secrets/agent
+      volumes:
+      - name: agent-secret
+        secret:
+          secretName: agent-fixture
+""")
+        self.assertEqual(violations, [])
+
 
 class BrokerContainer(unittest.TestCase):
     """The broker rule: an image that ships broker stubs needs a broker container."""
@@ -249,6 +265,22 @@ class BrokerContainer(unittest.TestCase):
       containers:
       - name: agent
       - name: broker
+""")
+        self.assertEqual(violations, [])
+
+    def test_stub_image_with_broker_sidecar_is_clean(self):
+        # A native sidecar broker (initContainers, restartPolicy Always) serves
+        # the stubs too; it starts before the agent, so refusing it would
+        # break the sidecar move for no reason.
+        self.write_stubs("fixture", ["transcripts-get"])
+        slug, violations = self.check("fixture", """spec:
+  template:
+    spec:
+      initContainers:
+      - name: broker
+        restartPolicy: Always
+      containers:
+      - name: agent
 """)
         self.assertEqual(violations, [])
 

@@ -30,6 +30,11 @@ jobs:
           [ "${{ github.event_name }}" = "workflow_dispatch" ] && TAG="dev-${GITHUB_SHA::12}"
           echo "TAG=$TAG" >> "$GITHUB_ENV"
           podman build -t "ghcr.io/${{ github.repository_owner }}/buzz-agent-base:$TAG" .buzz/images/agent-base
+      - name: Stop a real container and measure it
+        # The image just built, not a rebuild: prove the broker container exits
+        # on SIGTERM and the agent container fits its stop budget before the
+        # image is pushed (staff 7f0c35c0, 2026-12-26).
+        run: AGENT_STOP_TEST_IMAGE="ghcr.io/${{ github.repository_owner }}/buzz-agent-base:$TAG" bash .buzz/images/agent-base/agent-container_stop_test.sh
       - name: Push
         run: |
           podman push --digestfile /tmp/digest "ghcr.io/${{ github.repository_owner }}/buzz-agent-base:$TAG"

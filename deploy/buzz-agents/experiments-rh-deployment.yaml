@@ -59,115 +59,16 @@ spec:
         seccompProfile:
           type: RuntimeDefault
       terminationGracePeriodSeconds: 3600
-      containers:
-      - name: agent
-        # buzz-agent-experiments-rh-v0.1.3 (built from 77e1b93, the PR 22
-        # merge carrying the rds-pi and oc-ro wrappers), pinned by registry
-        # digest like the other agents.
-        image: ghcr.io/pulp/buzz-agent-experiments-rh@sha256:88ea9fca9ae20a1bd632adfdbe867b2c5629e3062ef8afbc737c9b85664fdc81  # v0.1.11, registry digest
-        imagePullPolicy: IfNotPresent
-        securityContext:
-          allowPrivilegeEscalation: false
-          capabilities:
-            drop:
-            - ALL
-        env:
-        - name: AGENT_SLUG
-          value: experiments-rh
-        - name: AGENT_REVISION
-          value: v0.1.11
-        - name: AGENT_DEFINITION_REPO
-          value: https://github.com/pulp/hosted-agents.git
-        - name: AGENT_DEFINITION_REF
-          value: main
-        - name: AGENT_STATE_DIR
-          value: /state
-        - name: HOME
-          value: /home/agent
-        - name: KUBERNETES_NAMESPACE
-          valueFrom:
-            fieldRef:
-              fieldPath: metadata.namespace
-        - name: POD_NAME
-          valueFrom:
-            fieldRef:
-              fieldPath: metadata.name
-        - name: ANTHROPIC_BASE_URL
-          value: https://api.enmaas.devshift.net
-        - name: CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY
-          value: '1'
-        - name: ANTHROPIC_API_KEY
-          valueFrom:
-            secretKeyRef:
-              name: maas
-              key: token
-        # Phase 2 pair (leak-proofing): the nsec arrives by secretKeyRef, not a
-        # mounted Secret; every other credential lives in the broker sidecar.
-        - name: BUZZ_PRIVATE_KEY
-          valueFrom:
-            secretKeyRef:
-              name: agent-experiments-rh
-              key: nsec
-        - name: ANTHROPIC_MODEL
-          value: rits/zai-org/glm-5-3
-        - name: ANTHROPIC_DEFAULT_OPUS_MODEL
-          value: rits/zai-org/glm-5-3
-        - name: ANTHROPIC_DEFAULT_SONNET_MODEL
-          value: rits/zai-org/glm-5-3
-        - name: ANTHROPIC_DEFAULT_HAIKU_MODEL
-          value: rits/zai-org/glm-5-3
-        - name: ANTHROPIC_SMALL_FAST_MODEL
-          value: rits/zai-org/glm-5-3
-        - name: HTTP_PROXY
-          value: ''
-        - name: HTTPS_PROXY
-          value: ''
-        - name: NO_PROXY
-          value: localhost,127.0.0.1,.svc,.cluster.local,10.128.0.0/14,172.30.0.0/16
-        - name: http_proxy
-          value: ''
-        - name: https_proxy
-          value: ''
-        - name: no_proxy
-          value: localhost,127.0.0.1,.svc,.cluster.local,10.128.0.0/14,172.30.0.0/16
-        - name: DISABLE_TELEMETRY
-          value: '1'
-        # Minted with the identity by Brian's Claude 2026-12-11 (bench event
-        # 2cbd67cc); signed by cos-rh's NIP-OA tag in
-        # .buzz/agents/experiments-rh/auth-tag.
-        - name: AGENT_PUBKEY
-          value: 7f748f5261d5bdd9590b88989855f212a0218c4d81de9cf2a80c5d290b3b53bd
-        - name: PRESTOP
-          value: '1'
-        lifecycle:
-          preStop:
-            exec:
-              command:
-              - /bin/sh
-              - -c
-              - '[ -n "$PRESTOP" ] && exec /usr/local/bin/agent-prestop || true'
-        resources:
-          requests:
-            cpu: 250m
-            memory: 1Gi
-          limits:
-            cpu: '1'
-            memory: 2Gi
-        volumeMounts:
-        - name: state
-          mountPath: /state
-        - name: home
-          mountPath: /home/agent
-        - name: session
-          mountPath: /run/agent-session
-      # The secret-broker sidecar (minimal step, 2026-12-17): the v0.1.3 image
-      # turns every credential wrapper into a broker stub, and this container
-      # is the half that holds the credentials and serves the allowlisted
-      # wrapper calls on 127.0.0.1:8787, plus the transcript leak alarm. Same
-      # image as the session container, broker-start entrypoint. The session
-      # container keeps its mounts for now; moving them out entirely is the
-      # leak-proofing promise line's step, not this one.
+      # Native sidecar (k8s 1.28+; hcmais01ue1 is OpenShift 5.0): started before
+      # the agent, and on stop terminated only after the agent container has
+      # exited, so the agent keeps its credentials while it finishes an
+      # in-flight turn. broker-server is this container's PID 1 and handles
+      # SIGTERM (the next agent-base rebuild), so it exits instead of ignoring the
+      # signal until the kubelet force-kills it at the end of the 3600s grace
+      # (staff thread 7f0c35c0, 2026-12-26).
+      initContainers:
       - name: broker
+        restartPolicy: Always
         image: ghcr.io/pulp/buzz-agent-experiments-rh@sha256:88ea9fca9ae20a1bd632adfdbe867b2c5629e3062ef8afbc737c9b85664fdc81  # v0.1.11, registry digest
         imagePullPolicy: IfNotPresent
         command:
@@ -266,6 +167,120 @@ spec:
         - name: ro-pulp-stage-workers
           mountPath: /run/secrets/readonly/pulp-stage-workers
           readOnly: true
+      containers:
+      - name: agent
+        # buzz-agent-experiments-rh-v0.1.3 (built from 77e1b93, the PR 22
+        # merge carrying the rds-pi and oc-ro wrappers), pinned by registry
+        # digest like the other agents.
+        image: ghcr.io/pulp/buzz-agent-experiments-rh@sha256:88ea9fca9ae20a1bd632adfdbe867b2c5629e3062ef8afbc737c9b85664fdc81  # v0.1.11, registry digest
+        imagePullPolicy: IfNotPresent
+        securityContext:
+          allowPrivilegeEscalation: false
+          capabilities:
+            drop:
+            - ALL
+        env:
+        - name: AGENT_SLUG
+          value: experiments-rh
+        - name: AGENT_REVISION
+          value: v0.1.11
+        - name: AGENT_DEFINITION_REPO
+          value: https://github.com/pulp/hosted-agents.git
+        - name: AGENT_DEFINITION_REF
+          value: main
+        - name: AGENT_STATE_DIR
+          value: /state
+        - name: HOME
+          value: /home/agent
+        - name: KUBERNETES_NAMESPACE
+          valueFrom:
+            fieldRef:
+              fieldPath: metadata.namespace
+        - name: POD_NAME
+          valueFrom:
+            fieldRef:
+              fieldPath: metadata.name
+        - name: ANTHROPIC_BASE_URL
+          value: https://api.enmaas.devshift.net
+        - name: CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY
+          value: '1'
+        - name: ANTHROPIC_API_KEY
+          valueFrom:
+            secretKeyRef:
+              name: maas
+              key: token
+        # Phase 2 pair (leak-proofing): the nsec arrives by secretKeyRef, not a
+        # mounted Secret; every other credential lives in the broker sidecar.
+        - name: BUZZ_PRIVATE_KEY
+          valueFrom:
+            secretKeyRef:
+              name: agent-experiments-rh
+              key: nsec
+        - name: ANTHROPIC_MODEL
+          value: rits/zai-org/glm-5-3
+        - name: ANTHROPIC_DEFAULT_OPUS_MODEL
+          value: rits/zai-org/glm-5-3
+        - name: ANTHROPIC_DEFAULT_SONNET_MODEL
+          value: rits/zai-org/glm-5-3
+        - name: ANTHROPIC_DEFAULT_HAIKU_MODEL
+          value: rits/zai-org/glm-5-3
+        - name: ANTHROPIC_SMALL_FAST_MODEL
+          value: rits/zai-org/glm-5-3
+        - name: HTTP_PROXY
+          value: ''
+        - name: HTTPS_PROXY
+          value: ''
+        - name: NO_PROXY
+          value: localhost,127.0.0.1,.svc,.cluster.local,10.128.0.0/14,172.30.0.0/16
+        - name: http_proxy
+          value: ''
+        - name: https_proxy
+          value: ''
+        - name: no_proxy
+          value: localhost,127.0.0.1,.svc,.cluster.local,10.128.0.0/14,172.30.0.0/16
+        - name: DISABLE_TELEMETRY
+          value: '1'
+        # Minted with the identity by Brian's Claude 2026-12-11 (bench event
+        # 2cbd67cc); signed by cos-rh's NIP-OA tag in
+        # .buzz/agents/experiments-rh/auth-tag.
+        - name: AGENT_PUBKEY
+          value: 7f748f5261d5bdd9590b88989855f212a0218c4d81de9cf2a80c5d290b3b53bd
+        # agent-prestop announces a restart in the active threads. Only the
+        # cos-rh and auditor-rh images carry it (with agent-runtime-env); this
+        # image does not, so PRESTOP=1 made the preStop hook exec a missing
+        # binary and fail with 127 (the FailedPreStopHook on every stop,
+        # alcove-dev 2026-12-26, staff 7f0c35c0). Unset until the image ships
+        # it; the entrypoint writes the replay floor itself either way.
+        - name: PRESTOP
+          value: ''
+        lifecycle:
+          preStop:
+            exec:
+              command:
+              - /bin/sh
+              - -c
+              - '[ -n "$PRESTOP" ] && exec /usr/local/bin/agent-prestop || true'
+        resources:
+          requests:
+            cpu: 250m
+            memory: 1Gi
+          limits:
+            cpu: '1'
+            memory: 2Gi
+        volumeMounts:
+        - name: state
+          mountPath: /state
+        - name: home
+          mountPath: /home/agent
+        - name: session
+          mountPath: /run/agent-session
+      # The secret-broker sidecar (minimal step, 2026-12-17): the v0.1.3 image
+      # turns every credential wrapper into a broker stub, and this container
+      # is the half that holds the credentials and serves the allowlisted
+      # wrapper calls on 127.0.0.1:8787, plus the transcript leak alarm. Same
+      # image as the session container, broker-start entrypoint. The session
+      # container keeps its mounts for now; moving them out entirely is the
+      # leak-proofing promise line's step, not this one.
       - name: transcripts
         image: ghcr.io/pulp/buzz-transcripts@sha256:68fceb2869c6804ff3899846134e507de47a7fdd9ad90e3382e3b38d4acd320e  # v0.1.4 (8dc80571), registry digest
         imagePullPolicy: IfNotPresent
