@@ -1,7 +1,9 @@
 # sprig-rh: buzz-sprig (buzz-acp, buzz and friends in one musl binary) rebuilt
-# from upstream block/buzz 16eb0b66, the revision ghcr.io/block/buzz-sprig@sha256:40c2775f
-# (agent-base's current FROM) was built from, plus the carried patches. A copy of
+# from the bmbouter/buzz fork 16eb0b66, the revision ghcr.io/block/buzz-sprig@sha256:40c2775f
+# (agent-base's old FROM) was built from, plus the carried patches. A copy of
 # Personal's sprig build (RH parity phase C): code is copied, nothing is shared.
+# Upstream block/buzz removed buzz-acp and the sprig image on 2026-12-10 (PR 10347),
+# so the fork is where we maintain it (staff 4212368c); same revision as before.
 # Bump BUZZ_REV and the patches together, deliberately.
 # heartbeat-gate.patch: --heartbeat-gate and --metrics-addr, so agent-base's
 # promise-check can gate each heartbeat. Drop it once upstream carries the feature.
@@ -9,7 +11,7 @@ FROM docker.io/library/rust:1.100-alpine3.22@sha256:419cec9d3164c20ff947f01dc63a
 ARG BUZZ_REV=16eb0b6685a9ea5cd06275aed172903dac69f225
 RUN apk add --no-cache build-base cmake git musl-dev openssl-dev openssl-libs-static perl pkgconf protoc
 WORKDIR /build
-RUN git init -q . && git fetch -q --depth 1 https://github.com/block/buzz "$BUZZ_REV" \
+RUN git init -q . && git fetch -q --depth 1 https://github.com/bmbouter/buzz "$BUZZ_REV" \
  && git checkout -q FETCH_HEAD && test "$(git rev-parse HEAD)" = "$BUZZ_REV"
 COPY patches/ /patches/
 RUN for p in /patches/*.patch; do git apply "$p"; done
