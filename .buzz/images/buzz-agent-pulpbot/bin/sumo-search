@@ -189,7 +189,11 @@ echo "sumo-search: job $job_id created" >&2
 deadline=$(( $(date +%s) + timeout ))
 while :; do
   code=$(sumo GET "$job_path") || exit 4
-  case "$code" in 2*) : ;; *) api_error "could not read the status of job $job_id" "$code"; exit 4 ;; esac
+  case "$code" in 2*) : ;; *) api_error "could not read the status of job $job_id" "$code"
+    if [ "$code" = 404 ] && grep -q 'searchjob.jobid.invalid' "$work/resp" 2>/dev/null; then
+      echo "sumo-search: hint: Sumo created the job but says its id is invalid on the first status read; a bare query without an _index filter failed this way while _index= queries succeed (seen 2026-12-26). Retry with an explicit _index= filter in the query." >&2
+    fi
+    exit 4 ;; esac
   status=$(cat "$work/resp")
   errs=$(printf '%s' "$status" | jq -r '(.pendingErrors // []) | join("; ")')
   [ -z "$errs" ] || { echo "sumo-search: search failed: $errs" >&2; exit 5; }
