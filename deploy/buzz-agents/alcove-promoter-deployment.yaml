@@ -68,17 +68,20 @@ spec:
           type: RuntimeDefault
       containers:
       - name: promoter
-        # v0.3.4 (29860fd, PR 165 at 5520f57), registry digest. Pinned by
-        # digest, never a tag. On top of v0.3.3, this build posts the
-        # merge queue's two line statuses on main's head (alcove-line,
-        # alcove-production, by the promoter's bot login), refreshed on
-        # every poll while a release waits, never reposted unchanged;
-        # the statuses carry the stop tag and its recorded stop time, and
-        # the same step cancels queue entries that no longer fit the
-        # line state. First release to staging under it is the
-        # staging-stop drill (goal 2 real run 2).
-        # Rollback digest: 6cd3116aa0fe832e74aea00754f04199eba3f4d07ee1169c1a490a5eae22e832 (v0.3.3).
-        image: ghcr.io/pulp/alcove-promoter@sha256:b52a8da4e89fa784e26d8746faf16d79a2ff12794613d17e0b9dab0014af19db
+        # v0.3.5 (PR 201 at 3041df5, tag pushed by cos-rh), registry
+        # digest. Pinned by digest, never a tag. On top of v0.3.4, this
+        # build reads the two new internal keys (staging test login) and
+        # the suite_mode public key, and runs the staging suite's work
+        # checks on staging after each release to staging: sign-in, the
+        # marker task with its pod-hostname proof, cleanup and masking
+        # checks, all with per-step deadlines. SuiteRunner passes only
+        # the mode and the login to the suite environment, never the
+        # promoter's own tokens. The suite output is logged and its
+        # REPORT summary rides the staging status. On the four old
+        # internal keys the work checks are skipped with a visible SKIP
+        # and releases flow on health alone (tests hold both states).
+        # Rollback digest: b52a8da4e89fa784e26d8746faf16d79a2ff12794613d17e0b9dab0014af19db (v0.3.4).
+        image: ghcr.io/pulp/alcove-promoter@sha256:f73c9fc8254523f35df2469fcb4a4cc9a6463cc7d7353f6a31d3bcf003e33773
         imagePullPolicy: IfNotPresent
         args: ["-write"]
         securityContext:
@@ -141,11 +144,11 @@ spec:
             release_run_timeout: 60m
             start_after: v0.63.5
             hold_production: true
-            # No suite_mode here: the deployed promoter v0.3.4 refuses any
-            # key it does not know, so a new public key must never ride a
-            # pull request that does not also pin the image that reads it.
-            # The default is report anyway; the key itself comes in the same
-            # pull request as the image pin that understands it.
+            # suite_mode rides in the same pull request as the image pin
+            # that reads it: report runs the staging work checks and
+            # reports their result in the staging status without gating
+            # on it; decide makes a red check stop the release.
+            suite_mode: report
         resources:
           requests:
             cpu: 50m
