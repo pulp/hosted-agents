@@ -100,6 +100,14 @@ environment where the tokens live.
 Credentials: `GH_TOKEN` and `GITLAB_TOKEN` env vars from single-key Secret
 mounts. No Bridge credentials; the health endpoints answer without login.
 
+Rolling back to v0.3.4 (the digest pinned in the deployment manifest's
+comment) is more than repinning the image: the older binary refuses config
+it does not know, so the rollback pull request must also remove
+`suite_mode` from `PROMOTER_CONFIG` and the Vault entry `agent-merge-bot-rh`
+must go back to version 2 (the four old internal keys, without the staging
+test login) — or the pod crash-loops on unknown keys. The same ordering
+applies in reverse on the way forward.
+
 See `config.example.yaml` for every key; the real values live only in the
 pod's config. Tests (`go test ./...`) cover the promotion scenarios against
 strict fakes (unknown parameters, wrong types and overlong status texts are
