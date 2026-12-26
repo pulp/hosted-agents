@@ -1,0 +1,487 @@
+From 2ad85b81b146ac2ad23084a273672cd79ef3f5ba Mon Sep 17 00:00:00 2001
+From: "cos-rh (AI agent)" <cos-rh@agents.pulpproject.org>
+Date: Sat, 26 Dec 2026 22:16:22 +0000
+Subject: [PATCH] buzz-acp: close idle thread sessions on a TTL
+ (BUZZ_ACP_IDLE_SESSION_TTL)
+
+Unset (0) keeps today's behaviour: thread sessions and their provider
+subprocesses stay alive forever, which is what OOMKilled two agents.
+When set (14400s on the RH agents), a reaper pass in the main loop
+invalidates thread sessions idle past the TTL and drains their
+session/close. Guards: queued work, held threads, in-flight turns,
+conversation scopes, and unstamped sessions are never reaped.
+
+Co-Authored-By: Claude Code <noreply@anthropic.com>
+---
+ crates/buzz-acp/src/config.rs |  12 ++
+ crates/buzz-acp/src/lib.rs    |  46 ++++++
+ crates/buzz-acp/src/pool.rs   | 303 ++++++++++++++++++++++++++++++++++
+ 3 files changed, 361 insertions(+)
+
+diff --git a/crates/buzz-acp/src/config.rs b/crates/buzz-acp/src/config.rs
+index 2330f479..029936bb 100644
+--- a/crates/buzz-acp/src/config.rs
++++ b/crates/buzz-acp/src/config.rs
+@@ -414,6 +414,13 @@ pub struct CliArgs {
+           value_parser = clap::value_parser!(u32))]
+     pub max_turns_per_session: u32,
+ 
++    /// Close thread-scoped provider sessions that have been idle for at
++    /// least this many seconds. 0 (the default) disables the reaper entirely,
++    /// keeping today's behaviour. Conversation/DM scopes and heartbeat
++    /// sessions are never reaped.
++    #[arg(long, env = "BUZZ_ACP_IDLE_SESSION_TTL", default_value_t = 0)]
++    pub idle_session_ttl: u64,
++
+     /// Disable automatic presence (online/offline) status.
+     #[arg(long, env = "BUZZ_ACP_NO_PRESENCE")]
+     pub no_presence: bool,
+@@ -595,6 +602,9 @@ pub struct Config {
+     pub context_message_limit: u32,
+     /// Maximum turns per session before proactive rotation. 0 = disabled.
+     pub max_turns_per_session: u32,
++    /// Close thread-scoped provider sessions idle at least this long.
++    /// 0 = no reaper.
++    pub idle_session_ttl_secs: u64,
+     pub presence_enabled: bool,
+     pub typing_enabled: bool,
+     /// Whether NIP-AE agent core memory injection is enabled. When false,
+@@ -1227,6 +1237,7 @@ impl Config {
+             config_path: args.config,
+             context_message_limit: args.context_message_limit,
+             max_turns_per_session: args.max_turns_per_session,
++            idle_session_ttl_secs: args.idle_session_ttl,
+             presence_enabled: !args.no_presence,
+             typing_enabled: !args.no_typing,
+             memory_enabled: args.memory && !args.no_memory,
+@@ -1610,6 +1621,7 @@ mod tests {
+             config_path: PathBuf::from("./buzz-acp.toml"),
+             context_message_limit: 12,
+             max_turns_per_session: 0,
++            idle_session_ttl_secs: 0,
+             presence_enabled: true,
+             typing_enabled: true,
+             memory_enabled: true,
+diff --git a/crates/buzz-acp/src/lib.rs b/crates/buzz-acp/src/lib.rs
+index 1adb6c97..5a7d6adc 100644
+--- a/crates/buzz-acp/src/lib.rs
++++ b/crates/buzz-acp/src/lib.rs
+@@ -3157,6 +3157,22 @@ async fn run_harness(
+         ))
+     };
+ 
++    // Idle thread-session reaper: close thread sessions whose last completed
++    // turn is older than BUZZ_ACP_IDLE_SESSION_TTL, freeing the provider
++    // subprocesses they pin. 0 (the default) disables it entirely, keeping
++    // today's behaviour. The tick is capped at 60s so short TTLs stay
++    // reasonably precise without waking a quiet harness often.
++    let idle_session_ttl = Duration::from_secs(config.idle_session_ttl_secs);
++    let mut idle_session_reaper = if idle_session_ttl.is_zero() {
++        None
++    } else {
++        let interval = idle_session_ttl.min(Duration::from_secs(60));
++        Some(tokio::time::interval_at(
++            tokio::time::Instant::now() + interval,
++            interval,
++        ))
++    };
++
+     // Runs at the TOP of every loop iteration via Instant check — cannot be
+     // starved by the biased select. Slot refill spawns background tasks so
+     // spawn_and_init never blocks the main loop.
+@@ -3884,6 +3900,36 @@ async fn run_harness(
+                     }
+                     None
+                 }
++                _ = async {
++                    match idle_session_reaper.as_mut() {
++                        Some(timer) => timer.tick().await,
++                        None => std::future::pending().await,
++                    }
++                } => {
++                    let _ = result_rx; // end split borrow before touching pool
++                    // Thread sessions idle past the TTL are invalidated (the
++                    // harness maps drop synchronously) and then closed; a
++                    // message arriving meanwhile dispatches to a fresh session
++                    // and is never lost. Sessions with queued work, a held
++                    // thread, or an in-flight turn are skipped by the reaper's
++                    // guards, and the whole arm is inert with a zero TTL.
++                    if pool_ready && !idle_session_ttl.is_zero() {
++                        let reaped = pool.reap_idle_thread_sessions(
++                            idle_session_ttl,
++                            tokio::time::Instant::now(),
++                            |scope| queue.has_pending_scope(scope),
++                        );
++                        if reaped > 0 {
++                            tracing::info!(
++                                reaped,
++                                ttl_secs = config.idle_session_ttl_secs,
++                                "idle session reaper closed stale thread sessions"
++                            );
++                        }
++                        pool.drain_idle_pending_closes().await;
++                    }
++                    None
++                }
+                 _ = async {
+                     match heartbeat.as_mut() {
+                         Some(hb) => hb.tick().await,
+diff --git a/crates/buzz-acp/src/pool.rs b/crates/buzz-acp/src/pool.rs
+index fdb9cd14..cb53c6ca 100644
+--- a/crates/buzz-acp/src/pool.rs
++++ b/crates/buzz-acp/src/pool.rs
+@@ -157,6 +157,10 @@ pub struct SessionState {
+     /// pool uses this fence to discard that stale provider session before the
+     /// worker becomes claimable again.
+     scope_owner_generations: HashMap<SessionScope, u64>,
++    /// Last completed-turn (or session-creation) time per scope, for the
++    /// idle-session reaper. Stamped while the agent is checked out; read only
++    /// while it sits idle. A scope missing a stamp is never reaped.
++    pub last_activity: HashMap<SessionScope, tokio::time::Instant>,
+     /// Provider session ids dropped by an invalidate but not yet closed with
+     /// `session/close`. Invalidate paths run where the ACP client may not be
+     /// reachable or awaitable (ownership-fence discards, `!rotate` on idle
+@@ -200,6 +204,7 @@ impl SessionState {
+         self.canvas_sections.remove(scope);
+         self.deliveries.remove(scope);
+         self.scope_owner_generations.remove(scope);
++        self.last_activity.remove(scope);
+         match self.sessions.remove(scope) {
+             Some(sid) => {
+                 self.pending_closes.push(sid);
+@@ -252,6 +257,7 @@ impl SessionState {
+         self.canvas_sections.clear();
+         self.deliveries.clear();
+         self.scope_owner_generations.clear();
++        self.last_activity.clear();
+     }
+ 
+     pub(crate) fn mark_scope_delivery_success(
+@@ -1215,6 +1221,98 @@ impl AgentPool {
+         }
+     }
+ 
++    /// Queue the thread-scoped sessions that have been idle for at least
++    /// `ttl` for closing, so [`AgentPool::drain_idle_pending_closes`] can send
++    /// their `session/close`. Returns how many scopes were reaped.
++    ///
++    /// Never reaps a session that still has work, from any angle the harness
++    /// can see:
++    /// - a running turn: its worker is checked out, so the scope's state is
++    ///   invisible to the pool (and the reaper double-checks `task_map`);
++    /// - a queued event for the scope: `has_pending_work` (the caller passes
++    ///   the event queue's scope check);
++    /// - a thread held for a busy session owner (`held_since`);
++    /// - conversation/DM scopes and heartbeat sessions: never reaped.
++    /// - a scope with no activity stamp: treated as ageless, never reaped.
++    ///
++    /// buzz-acp cannot see background commands or subagents a completed turn
++    /// left running inside the provider session; closing the session
++    /// terminates them, exactly as a rotation or a pod restart does today.
++    /// A session that just finished a turn is safe (its stamp is fresh), so
++    /// only genuinely idle threads are at risk, and a deployment that leaves
++    /// long-running background work in sessions must size the TTL above the
++    /// longest tolerated run.
++    pub fn reap_idle_thread_sessions(
++        &mut self,
++        ttl: Duration,
++        now: tokio::time::Instant,
++        has_pending_work: impl Fn(&SessionScope) -> bool,
++    ) -> usize {
++        // Pass 1 (shared borrow): which idle workers hold thread sessions old
++        // enough to consider. Checked-out workers are invisible, which is the
++        // in-flight guard.
++        let candidates: Vec<(usize, SessionScope)> = self
++            .agents
++            .iter()
++            .filter_map(|slot| {
++                let agent = slot.as_ref()?;
++                let scopes: Vec<SessionScope> = agent
++                    .state
++                    .sessions
++                    .keys()
++                    .filter(|scope| {
++                        scope.is_thread()
++                            && agent
++                                .state
++                                .last_activity
++                                .get(scope)
++                                .map(|last| now.saturating_duration_since(*last) >= ttl)
++                                .unwrap_or(false)
++                    })
++                    .cloned()
++                    .collect();
++                Some(scopes.into_iter().map(move |s| (agent.index, s)))
++            })
++            .flatten()
++            .collect();
++        // Pass 2 (exclusive): apply the work guards, then invalidate through
++        // the same per-scope path `!rotate` uses, so ownership fences and hold
++        // stamps stay consistent and the id queues for close.
++        let mut reaped = 0;
++        for (agent_index, scope) in candidates {
++            if has_pending_work(&scope)
++                || self.held_since.contains_key(&scope)
++                || self
++                    .task_map
++                    .values()
++                    .any(|m| m.scope.as_ref() == Some(&scope))
++            {
++                continue;
++            }
++            // Only reap while the candidate still sits idle in its slot: the
++            // world cannot change under the main loop, but stay defensive.
++            let still_idle = self
++                .agents
++                .get(agent_index)
++                .map(|slot| slot.as_ref().map(|a| a.index) == Some(agent_index))
++                .unwrap_or(false);
++            if !still_idle {
++                continue;
++            }
++            if self.invalidate_scope_session(&scope) > 0 {
++                tracing::info!(
++                    target: "pool::session",
++                    agent = agent_index,
++                    scope = %scope.telemetry_label(),
++                    ttl_secs = ttl.as_secs(),
++                    "idle session reaped — closing provider session"
++                );
++                reaped += 1;
++            }
++        }
++        reaped
++    }
++
+     /// Confirm that pending work for `scope` successfully claimed a worker.
+     ///
+     /// In particular, an expired busy-owner hold must not be consumed until
+@@ -2803,6 +2901,9 @@ pub async fn run_prompt_task(
+                             scope.telemetry_label()
+                         );
+                         agent.state.sessions.insert(scope.clone(), sid.clone());
++                        agent.state
++                            .last_activity
++                            .insert(scope.clone(), tokio::time::Instant::now());
+                         agent
+                             .state
+                             .deliveries
+@@ -3502,6 +3603,14 @@ pub async fn run_prompt_task(
+             log_stop_reason(&source, &stop_reason);
+ 
+             if let PromptSource::Channel(scope) = &source {
++                // A completed turn marks the thread active for the idle
++                // reaper. Stamped here (not at dispatch) so the age counts
++                // from the end of work, and only on Ok: a failed turn
++                // retries sooner than any sane TTL anyway.
++                agent
++                    .state
++                    .last_activity
++                    .insert(scope.clone(), tokio::time::Instant::now());
+                 let standing_sent = !agent.has_system_prompt_support();
+                 record_scope_delivery_success(
+                     &mut agent,
+@@ -8986,6 +9095,200 @@ printf '%s\n' '{{"jsonrpc":"2.0","id":0,"result":{{"stopReason":"end_turn"}}}}'"
+         assert!(agent.state.pending_closes.is_empty());
+     }
+ 
++    #[tokio::test]
++    async fn reap_idle_thread_sessions_respects_guards() {
++        // Never close a session that still has work: queued events, a held
++        // thread, an in-flight turn (task_map guard), a conversation/DM scope,
++        // a fresh activity stamp, or no stamp at all.
++        let ch = Uuid::new_v4();
++        let now = tokio::time::Instant::now();
++        let old = now - Duration::from_secs(3600);
++        let mut agent = idle_agent_with_session(0, thread_scope(ch, &"a".repeat(64))).await;
++        agent.state.sessions.clear();
++        for (root, stamp) in [
++            ("a", Some(old)),      // reaped: idle past the TTL
++            ("b", Some(old)),      // kept: queued work pending
++            ("c", Some(old)),      // kept: held for a busy owner
++            ("d", Some(old)),      // kept: in-flight turn (task_map)
++            ("e", Some(now)),      // kept: fresh stamp
++            ("f", None),           // kept: no stamp — never reap ageless
++        ] {
++            let scope = thread_scope(ch, &root.to_string().repeat(64));
++            agent.state.sessions.insert(scope.clone(), format!("sess-{root}"));
++            if let Some(stamp) = stamp {
++                agent.state.last_activity.insert(scope, stamp);
++            }
++        }
++        // A conversation scope is never reaped even when old.
++        let conv_scope = conv(ch);
++        agent.state.sessions.insert(conv_scope.clone(), "sess-conv".into());
++        agent.state.last_activity.insert(conv_scope, old);
++
++        let mut pool = AgentPool::from_slots(vec![Some(agent)]);
++        for root in ["a", "b", "c", "d", "e", "f"] {
++            let scope = thread_scope(ch, &root.to_string().repeat(64));
++            pool.record_scope_owner(scope.clone(), 0);
++        }
++        pool.record_scope_owner(conv_scope.clone(), 0);
++        let held_scope = thread_scope(ch, &"c".to_string().repeat(64));
++        pool.held_since.insert(held_scope.clone(), now);
++        let busy_scope = thread_scope(ch, &"d".to_string().repeat(64));
++        mark_agent_busy(&mut pool, 1, busy_scope.clone());
++
++        let queued_scope = thread_scope(ch, &"b".to_string().repeat(64));
++        let reaped = pool.reap_idle_thread_sessions(Duration::from_secs(60), now, |scope| {
++            *scope == queued_scope
++        });
++
++        assert_eq!(reaped, 1, "only the genuinely idle thread session is reaped");
++        let agent = pool.agents[0].as_ref().expect("idle test agent");
++        assert_eq!(
++            agent.state.pending_closes,
++            vec!["sess-a".to_string()],
++            "only the idle session queued a close"
++        );
++        assert!(!agent.state.sessions.contains_key(&thread_scope(ch, &"a".to_string().repeat(64))));
++        for root in ["b", "c", "d", "e", "f"] {
++            assert!(
++                agent.state.sessions.contains_key(&thread_scope(ch, &root.to_string().repeat(64))),
++                "guarded scope {root} must survive"
++            );
++        }
++        assert!(
++            agent.state.sessions.contains_key(&conv_scope),
++            "conversation scopes are never reaped"
++        );
++    }
++
++    /// Fake adapter that pins a real `sleep 300` subprocess per `session/new`
++    /// and terminates it on `session/close`, logging both. This is the shape
++    /// of the real leak: every open provider session holds a live subprocess
++    /// with its context in memory.
++    async fn subprocess_pinning_agent(dir: &std::path::Path) -> OwnedAgent {
++        let events = dir.join("events.log");
++        let script_path = dir.join("pinning_agent.py");
++        let script = format!(
++            r#"import json, subprocess, sys
++children = {{}}
++def log(kind, sid, pid):
++    with open({events:?}, "a") as f:
++        f.write("{{}} {{}} {{}}\n".format(kind, sid, pid))
++for line in sys.stdin:
++    line = line.strip()
++    if not line:
++        continue
++    try:
++        msg = json.loads(line)
++    except ValueError:
++        continue
++    method = msg.get("method")
++    if method == "session/new":
++        sid = "sess-{{}}".format(len(children))
++        p = subprocess.Popen(["sleep", "300"])
++        children[sid] = p
++        log("spawn", sid, p.pid)
++        reply = {{"jsonrpc": "2.0", "id": msg["id"], "result": {{"sessionId": sid}}}}
++    elif method == "session/close":
++        sid = msg["params"]["sessionId"]
++        p = children.pop(sid, None)
++        if p is not None:
++            p.terminate()
++            p.wait()
++            log("close", sid, p.pid)
++        reply = {{"jsonrpc": "2.0", "id": msg["id"], "result": {{}}}}
++    else:
++        reply = {{"jsonrpc": "2.0", "id": msg["id"], "result": {{}}}}
++    sys.stdout.write(json.dumps(reply) + "\n")
++    sys.stdout.flush()
++"#
++        );
++        std::fs::write(&script_path, script).expect("write fake agent");
++        let acp = AcpClient::spawn(
++            "python3",
++            &[script_path.to_string_lossy().into_owned()],
++            &[],
++            false,
++        )
++        .await
++        .expect("spawn pinning agent");
++        let mut agent = OwnedAgent {
++            index: 0,
++            acp,
++            state: SessionState::default(),
++            model_capabilities: None,
++            desired_model: None,
++            model_overridden: false,
++            desired_model_request_id: None,
++            desired_model_pending_ack: false,
++            startup_effort: None,
++            agent_name: "pinning-agent".into(),
++            goose_system_prompt_supported: None,
++            protocol_version: 2,
++        };
++        agent.acp.set_session_close_supported(true);
++        agent
++    }
++
++    #[tokio::test]
++    async fn idle_reaper_frees_pinned_subprocesses() {
++        // The regression this guards: every thread session kept a provider
++        // subprocess alive forever, so memory grew with thread count. Open
++        // several sessions, let them go idle, and count that the subprocesses
++        // are gone.
++        let dir = tempfile::tempdir().expect("tempdir");
++        let mut agent = subprocess_pinning_agent(dir.path()).await;
++        let ch = Uuid::new_v4();
++        let now = tokio::time::Instant::now();
++        let old = now - Duration::from_secs(3600);
++        for root in ["a", "b", "c"] {
++            let scope = thread_scope(ch, &root.to_string().repeat(64));
++            let resp = agent
++                .acp
++                .session_new_full(
++                    dir.path().to_string_lossy().into_owned().as_str(),
++                    vec![],
++                    None,
++                    None,
++                )
++                .await
++                .expect("session/new");
++            agent.state.sessions.insert(scope.clone(), resp.session_id);
++            agent.state.last_activity.insert(scope, old);
++        }
++        let events_path = dir.path().join("events.log");
++        let spawned = std::fs::read_to_string(&events_path).expect("events log");
++        let pids: Vec<u32> = spawned
++            .lines()
++            .filter(|l| l.starts_with("spawn"))
++            .map(|l| l.rsplit(' ').next().expect("pid").parse().expect("u32"))
++            .collect();
++        assert_eq!(pids.len(), 3, "three sessions opened: {spawned}");
++        for pid in &pids {
++            assert!(
++                std::path::Path::new(&format!("/proc/{pid}")).exists(),
++                "subprocess {pid} must be alive before the reaper runs"
++            );
++        }
++
++        let mut pool = AgentPool::from_slots(vec![Some(agent)]);
++        for root in ["a", "b", "c"] {
++            pool.record_scope_owner(thread_scope(ch, &root.to_string().repeat(64)), 0);
++        }
++        let reaped = pool.reap_idle_thread_sessions(Duration::from_secs(60), now, |_| false);
++        assert_eq!(reaped, 3);
++        pool.drain_idle_pending_closes().await;
++
++        let events = std::fs::read_to_string(&events_path).expect("events log");
++        let closed = events.lines().filter(|l| l.starts_with("close")).count();
++        assert_eq!(closed, 3, "every pinned subprocess closed: {events}");
++        for pid in &pids {
++            assert!(
++                !std::path::Path::new(&format!("/proc/{pid}")).exists(),
++                "subprocess {pid} must be gone after the reaper ran"
++            );
++        }
++    }
++
+     /// Insert a `task_map` entry so `agent_index` reads as checked-out (busy)
+     /// for the busy-owner predicate, mirroring an in-flight prompt task without
+     /// spawning a real one. `busy_scope` is the turn the worker is running.
+-- 
+2.49.1
+

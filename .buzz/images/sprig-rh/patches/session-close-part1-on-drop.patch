@@ -1,0 +1,553 @@
+From 7369bcb3a7cf920f93ef79bf66bfca8fe0a47a21 Mon Sep 17 00:00:00 2001
+From: "cos-rh (AI agent)" <cos-rh@agents.pulpproject.org>
+Date: Sat, 26 Dec 2026 22:11:34 +0000
+Subject: [PATCH] feat(buzz-acp): close dropped provider sessions with
+ session/close
+
+Every session buzz-acp drops (ownership-fence discards on return, !rotate,
+channel-removal invalidation, rotation after a turn, heartbeat rotation)
+only removed the id from the harness maps. The adapter keeps each session
+object alive, and each one pins a provider subprocess with its full
+conversation context in memory, so per-thread sessions leak for the life
+of the adapter process. Two RH agents were OOMKilled by this on one day.
+
+Now every invalidate queues the dropped provider session id in a
+pending_closes outbox on the agent's SessionState, and two drain points
+send a bounded, best-effort session/close (the RPC added for heartbeat
+gating, capability-gated on adapters that advertise it):
+
+- return_agent closes a returning worker's drops before it is claimable
+  again (async now; all callers are the main loop);
+- drain_idle_pending_closes, awaited in the main loop after the idle-slot
+  invalidations (!rotate, channel removal), closes the rest.
+
+Guards:
+- never sent while a prompt is in flight: the drains run only on idle or
+  returning workers, and the ACP client is exclusively owned, so no
+  session/prompt can share the pipe with a close;
+- a message arriving while a close is in flight dispatches to a fresh
+  session: the maps drop the id synchronously before the close is sent,
+  and session/new always mints a fresh id, so a late, lost or rejected
+  close can only leak provider-side memory, never corrupt a turn;
+- bounded (10s per close) and capability-gated: an adapter that hangs or
+  never heard of session/close is logged and skipped, never blocking the
+  harness;
+- agent-exit paths queue ids too but never drain them, which is correct:
+  the sessions died with the process.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ crates/buzz-acp/src/lib.rs  |  18 +-
+ crates/buzz-acp/src/pool.rs | 352 +++++++++++++++++++++++++++++++++++-
+ 2 files changed, 356 insertions(+), 14 deletions(-)
+
+diff --git a/crates/buzz-acp/src/lib.rs b/crates/buzz-acp/src/lib.rs
+index 68b27a34..1adb6c97 100644
+--- a/crates/buzz-acp/src/lib.rs
++++ b/crates/buzz-acp/src/lib.rs
+@@ -3539,7 +3539,9 @@ async fn run_harness(
+                                     // the agent lost access).
+                                     let drained_ids = queue.drain_channel(ch);
+                                     let invalidated = if pool_ready {
+-                                        pool.invalidate_channel_sessions(ch)
++                                        let invalidated = pool.invalidate_channel_sessions(ch);
++                                        pool.drain_idle_pending_closes().await;
++                                        invalidated
+                                     } else {
+                                         0
+                                     };
+@@ -3703,6 +3705,10 @@ async fn run_harness(
+                                     } else {
+                                         let invalidated =
+                                             pool.invalidate_scope_session(&scope);
++                                        // The maps were updated synchronously above, so a
++                                        // message arriving while these provider-side closes
++                                        // are in flight dispatches to a fresh session.
++                                        pool.drain_idle_pending_closes().await;
+                                         tracing::info!(
+                                             channel_id = %buzz_event.channel_id,
+                                             scope = %scope.telemetry_label(),
+@@ -4007,7 +4013,7 @@ async fn run_harness(
+                                     goose_system_prompt_supported: None,
+                                     protocol_version,
+                                 };
+-                                pool.return_agent(agent);
++                                pool.return_agent(agent).await;
+                                 tracing::info!(agent = rr.index, "respawn complete");
+                             }
+                             Err(e) => {
+@@ -5530,7 +5536,7 @@ fn handle_prompt_result(
+                 outcome = outcome_label,
+                 "agent_returned"
+             );
+-            pool.return_agent(result.agent);
++            pool.return_agent(result.agent).await;
+         }
+         // Fatal outcomes: the agent subprocess is dead or poisoned — respawn it.
+         PromptOutcome::AgentExited | PromptOutcome::Timeout(_) => {
+@@ -5637,7 +5643,7 @@ fn handle_prompt_result(
+                 pid = harness_pid,
+                 "agent_returned (cancelled)"
+             );
+-            pool.return_agent(result.agent);
++            pool.return_agent(result.agent).await;
+         }
+         PromptOutcome::ProjectContextIndeterminate(reason) => {
+             tracing::warn!(
+@@ -5647,7 +5653,7 @@ fn handle_prompt_result(
+                 "agent_returned (local project context indeterminate — pipe intact)"
+             );
+             emit_turn_error(&reason, None);
+-            pool.return_agent(result.agent);
++            pool.return_agent(result.agent).await;
+         }
+         PromptOutcome::Error(ref e) => {
+             let is_transport_error = matches!(
+@@ -5697,7 +5703,7 @@ fn handle_prompt_result(
+                     "agent_returned (application error — pipe intact)"
+                 );
+                 emit_turn_error(&e.to_string(), error_code);
+-                pool.return_agent(result.agent);
++                pool.return_agent(result.agent).await;
+             }
+         }
+     }
+diff --git a/crates/buzz-acp/src/pool.rs b/crates/buzz-acp/src/pool.rs
+index 7a7e3229..fdb9cd14 100644
+--- a/crates/buzz-acp/src/pool.rs
++++ b/crates/buzz-acp/src/pool.rs
+@@ -157,6 +157,16 @@ pub struct SessionState {
+     /// pool uses this fence to discard that stale provider session before the
+     /// worker becomes claimable again.
+     scope_owner_generations: HashMap<SessionScope, u64>,
++    /// Provider session ids dropped by an invalidate but not yet closed with
++    /// `session/close`. Invalidate paths run where the ACP client may not be
++    /// reachable or awaitable (ownership-fence discards, `!rotate` on idle
++    /// workers, rotation after a turn); the ids wait here until the agent is
++    /// returned to the pool or the main loop drains idle workers, and are then
++    /// closed best-effort by [`close_dropped_sessions`]. Ids are never reused:
++    /// `session/new` always mints a fresh one, so a close that is lost,
++    /// rejected or late can only leak provider-side memory, never corrupt a
++    /// later turn.
++    pub pending_closes: Vec<String>,
+ }
+ 
+ impl SessionState {
+@@ -171,7 +181,9 @@ impl SessionState {
+                 self.invalidate_scope(scope);
+             }
+             PromptSource::Heartbeat => {
+-                self.heartbeat_session = None;
++                if let Some(sid) = self.heartbeat_session.take() {
++                    self.pending_closes.push(sid);
++                }
+                 self.heartbeat_turn_count = 0;
+                 self.heartbeat_standing_context_sent = false;
+             }
+@@ -179,14 +191,22 @@ impl SessionState {
+     }
+ 
+     /// Invalidate a single session scope's session and turn counter.
+-    /// Returns `true` if the scope had an active session.
++    /// Returns `true` if the scope had an active session. The dropped provider
++    /// session id is queued in `pending_closes` for a best-effort
++    /// `session/close` (see [`close_dropped_sessions`]).
+     pub fn invalidate_scope(&mut self, scope: &SessionScope) -> bool {
+         self.turn_counts.remove(scope);
+         self.core_sections.remove(scope);
+         self.canvas_sections.remove(scope);
+         self.deliveries.remove(scope);
+         self.scope_owner_generations.remove(scope);
+-        self.sessions.remove(scope).is_some()
++        match self.sessions.remove(scope) {
++            Some(sid) => {
++                self.pending_closes.push(sid);
++                true
++            }
++            None => false,
++        }
+     }
+ 
+     /// Invalidate every session scope belonging to `channel_id` (channel-wide
+@@ -216,10 +236,16 @@ impl SessionState {
+     }
+ 
+     /// Invalidate all sessions and turn counters (e.g. after agent exit).
++    /// Dropped provider session ids are queued in `pending_closes`; callers
++    /// that already know the adapter process is dead (agent-exit paths) simply
++    /// never drain them, which is correct — the sessions died with the process.
+     pub fn invalidate_all(&mut self) {
+-        self.sessions.clear();
++        self.pending_closes
++            .extend(self.sessions.drain().map(|(_, sid)| sid));
++        if let Some(sid) = self.heartbeat_session.take() {
++            self.pending_closes.push(sid);
++        }
+         self.turn_counts.clear();
+-        self.heartbeat_session = None;
+         self.heartbeat_turn_count = 0;
+         self.heartbeat_standing_context_sent = false;
+         self.core_sections.clear();
+@@ -260,6 +286,55 @@ impl SessionState {
+     }
+ }
+ 
++/// Bound for a best-effort `session/close` sent to an idle or returning
++/// worker: generous for a healthy adapter (the teardown is local work), short
++/// enough that a wedged adapter cannot stall the main loop for long.
++pub(crate) const SESSION_CLOSE_TIMEOUT: Duration = Duration::from_secs(10);
++
++/// Drain `pending_closes` on one agent, sending a bounded, best-effort
++/// `session/close` per dropped provider session. Called only where the worker
++/// is idle (no `session/prompt` can be in flight on the same client): when a
++/// task returns the agent to the pool, or from the main loop for workers
++/// invalidated in their slots. A missing capability, an adapter error, or a
++/// timeout is logged and skipped — the harness maps no longer reference these
++/// ids, so a failed close only leaks provider-side memory; a late response is
++/// skipped by request-id mismatch.
++pub(crate) async fn close_dropped_sessions(agent: &mut OwnedAgent) {
++    close_dropped_sessions_bounded(agent, SESSION_CLOSE_TIMEOUT).await
++}
++
++/// Test-visible core of [`close_dropped_sessions`] with an injected bound.
++pub(crate) async fn close_dropped_sessions_bounded(agent: &mut OwnedAgent, timeout: Duration) {
++    let pending = std::mem::take(&mut agent.state.pending_closes);
++    if pending.is_empty() {
++        return;
++    }
++    if !agent.acp.session_close_supported() {
++        tracing::debug!(
++            agent = agent.index,
++            count = pending.len(),
++            "adapter does not advertise session/close — dropping stale provider sessions without close"
++        );
++        return;
++    }
++    for sid in pending {
++        match agent.acp.session_close(&sid, timeout).await {
++            Ok(()) => tracing::info!(
++                target: "pool::session",
++                agent = agent.index,
++                session = %sid,
++                "session/close ok — provider session freed"
++            ),
++            Err(e) => tracing::warn!(
++                target: "pool::session",
++                agent = agent.index,
++                session = %sid,
++                "session/close failed ({e}) — provider session stays open; harness state is unaffected"
++            ),
++        }
++    }
++}
++
+ /// An agent with its session state, owned by the pool or a running task.
+ pub struct OwnedAgent {
+     pub index: usize,
+@@ -1077,7 +1152,13 @@ impl AgentPool {
+     }
+ 
+     /// Return an agent to its slot after a task completes.
+-    pub fn return_agent(&mut self, mut agent: OwnedAgent) {
++    /// Return an agent to its slot after a task completes. Stale sessions
++    /// (ownership changed while the worker was checked out) are invalidated
++    /// and then closed best-effort on the provider before the agent becomes
++    /// claimable again, so the subprocesses they pin are freed instead of
++    /// leaking for the life of the adapter process. Async for that reason:
++    /// every caller lives in the main loop's async context.
++    pub async fn return_agent(&mut self, mut agent: OwnedAgent) {
+         let stale_scopes: Vec<SessionScope> = agent
+             .state
+             .sessions
+@@ -1099,6 +1180,7 @@ impl AgentPool {
+             .scope_owner_generations
+             .retain(|scope, _| live_scopes.contains(scope));
+         let idx = agent.index;
++        close_dropped_sessions(&mut agent).await;
+         if self.agents[idx].is_some() {
+             // This is a bug: two tasks returned the same agent index. Log it
+             // loudly so it shows up in production logs, then overwrite — the
+@@ -1117,6 +1199,22 @@ impl AgentPool {
+         self.agents.iter().any(|slot| slot.is_some())
+     }
+ 
++    /// Close provider sessions queued by invalidates that ran against workers
++    /// sitting idle in their slots (`!rotate`, channel-removal invalidation).
++    /// Awaited from the main loop, where blocking is bounded by
++    /// [`SESSION_CLOSE_TIMEOUT`] per queued close and no dispatch can
++    /// interleave: each worker stays in its slot and becomes claimable again
++    /// as soon as its outbox is empty. The harness maps were updated before
++    /// the close was sent, so a message arriving meanwhile dispatches to a
++    /// fresh session and is never lost.
++    pub async fn drain_idle_pending_closes(&mut self) {
++        for slot in self.agents.iter_mut() {
++            if let Some(agent) = slot.as_mut() {
++                close_dropped_sessions(agent).await;
++            }
++        }
++    }
++
+     /// Confirm that pending work for `scope` successfully claimed a worker.
+     ///
+     /// In particular, an expired busy-owner hold must not be consumed until
+@@ -8650,6 +8748,244 @@ printf '%s\n' '{{"jsonrpc":"2.0","id":0,"result":{{"stopReason":"end_turn"}}}}'"
+         );
+     }
+ 
++    #[test]
++    fn invalidate_scope_queues_dropped_session_for_close() {
++        let ch = Uuid::new_v4();
++        let scope = thread_scope(ch, &"a".repeat(64));
++        let mut s = SessionState::default();
++        s.sessions.insert(scope.clone(), "sess-a".into());
++        assert!(s.invalidate_scope(&scope));
++        assert_eq!(s.pending_closes, vec!["sess-a".to_string()]);
++        // A second invalidate of the same scope must not double-queue the id.
++        assert!(!s.invalidate_scope(&scope));
++        assert_eq!(s.pending_closes.len(), 1);
++    }
++
++    #[test]
++    fn invalidate_all_queues_every_dropped_session_for_close() {
++        let ch = Uuid::new_v4();
++        let mut s = SessionState::default();
++        s.sessions.insert(thread_scope(ch, &"a".repeat(64)), "a".into());
++        s.sessions.insert(conv(ch), "c".into());
++        s.heartbeat_session = Some("hb".into());
++        s.invalidate_all();
++        let mut queued = s.pending_closes.clone();
++        queued.sort();
++        assert_eq!(
++            queued,
++            vec!["a".to_string(), "c".to_string(), "hb".to_string()]
++        );
++        assert!(s.sessions.is_empty());
++        assert!(s.heartbeat_session.is_none());
++    }
++
++    /// Scripted adapter for close tests: logs every request line to `capture`
++    /// and answers `session/close` with `{}` and `session/new` with a fresh
++    /// `sessionId`, echoing each request's id. `reply_delay` stalls before the
++    /// reply so a close can be observed in flight.
++    async fn scripted_close_agent(
++        capture: &std::path::Path,
++        reply_delay: std::time::Duration,
++    ) -> OwnedAgent {
++        let quoted = capture.to_string_lossy().replace('\'', "'\\''");
++        let delay_ms = reply_delay.as_millis();
++        let script = format!(
++            "while IFS= read -r line; do \
++                printf '%s\\n' \"$line\" >> '{quoted}'; \
++                id=$(printf '%s' \"$line\" | sed -n 's/.*\"id\":\\([0-9][0-9]*\\).*/\\1/p'); \
++                sleep {delay_ms} ; \
++                case \"$line\" in \
++                    *'\"method\":\"session/close\"'*) printf '{{\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":{{}}}}\\n' \"$id\" ;; \
++                    *'\"method\":\"session/new\"'*) printf '{{\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":{{\"sessionId\":\"fresh-sid\"}}}}\\n' \"$id\" ;; \
++                esac; \
++             done"
++        );
++        let acp = AcpClient::spawn("bash", &["-c".into(), script], &[], false)
++            .await
++            .expect("spawn scripted close agent");
++        let mut agent = OwnedAgent {
++            index: 0,
++            acp,
++            state: SessionState::default(),
++            model_capabilities: None,
++            desired_model: None,
++            model_overridden: false,
++            desired_model_request_id: None,
++            desired_model_pending_ack: false,
++            startup_effort: None,
++            agent_name: "close-test".into(),
++            goose_system_prompt_supported: None,
++            protocol_version: 2,
++        };
++        agent.acp.set_session_close_supported(true);
++        agent
++    }
++
++    #[tokio::test]
++    async fn return_agent_closes_stale_provider_sessions() {
++        let capture = std::env::temp_dir()
++            .join(format!("buzz-acp-close-return-{}.ndjson", Uuid::new_v4()));
++        let mut agent = scripted_close_agent(&capture, std::time::Duration::ZERO).await;
++        let ch = Uuid::new_v4();
++        let scope = thread_scope(ch, &"a".repeat(64));
++        // Ownership fence: another worker owns the scope, so this session is
++        // stale when the agent returns.
++        agent.state.sessions.insert(scope.clone(), "stale-sess".into());
++        let mut pool = AgentPool::from_slots(vec![Some(agent)]);
++        pool.record_scope_owner(scope.clone(), 99);
++        let agent = pool.agents[0].take().expect("idle test agent");
++        pool.return_agent(agent).await;
++
++        let written = std::fs::read_to_string(&capture).expect("captured requests");
++        assert!(
++            written.contains("session/close"),
++            "a stale provider session must be closed on return: {written}"
++        );
++        assert!(written.contains("stale-sess"));
++        let returned = pool.agents[0].as_ref().expect("agent re-slotted");
++        assert!(returned.state.pending_closes.is_empty());
++        assert!(returned.state.sessions.is_empty());
++    }
++
++    #[tokio::test]
++    async fn invalidated_session_is_unusable_before_close_lands() {
++        // A message arriving while a session/close is still in flight must
++        // dispatch to a fresh session and never be lost: the harness maps drop
++        // the id synchronously at invalidate time, and the close (however slow)
++        // targets only the dropped id. This is the `!rotate`-style idle path.
++        let capture = std::env::temp_dir()
++            .join(format!("buzz-acp-close-race-{}.ndjson", Uuid::new_v4()));
++        let mut agent =
++            scripted_close_agent(&capture, std::time::Duration::from_millis(300)).await;
++        let ch = Uuid::new_v4();
++        let ta = thread_scope(ch, &"a".repeat(64));
++        let tb = thread_scope(ch, &"b".repeat(64));
++        agent.state.sessions.insert(ta.clone(), "old-sess".into());
++        agent.state.sessions.insert(tb.clone(), "keep-sess".into());
++        let mut pool = AgentPool::from_slots(vec![Some(agent)]);
++        let ga = pool.record_scope_owner(ta.clone(), 0);
++        let gb = pool.record_scope_owner(tb.clone(), 0);
++        let agent = pool.agents[0].as_mut().expect("idle test agent");
++        agent.state.set_scope_owner_generation(ta.clone(), ga);
++        agent.state.set_scope_owner_generation(tb.clone(), gb);
++
++        let cleared = pool.invalidate_scope_session(&ta);
++
++        assert_eq!(cleared, 1);
++        assert!(
++            !pool.has_session_for(&ta),
++            "map is clear before any close is sent — a dispatch now starts fresh"
++        );
++        assert!(
++            pool.has_session_for(&tb),
++            "sibling thread untouched by the invalidation"
++        );
++        assert!(pool.agents[0]
++            .as_ref()
++            .expect("idle test agent")
++            .state
++            .pending_closes
++            .contains(&"old-sess".to_string()));
++
++        // While the close is in flight the main loop is the only writer, so a
++        // fresh session minted after the drain must be a different id and must
++        // not be closed by it.
++        pool.drain_idle_pending_closes().await;
++        let written = std::fs::read_to_string(&capture).expect("captured requests");
++        assert!(written.contains("old-sess"));
++        assert!(!written.contains("keep-sess"));
++        let agent = pool.agents[0].as_mut().expect("idle test agent");
++        let fresh = agent
++            .acp
++            .session_new_full("/tmp", vec![], None, None)
++            .await
++            .expect("fresh session minted after close");
++        assert_eq!(fresh.session_id, "fresh-sid");
++    }
++
++    #[tokio::test]
++    async fn drain_idle_pending_closes_closes_rotated_thread_session() {
++        let capture = std::env::temp_dir()
++            .join(format!("buzz-acp-close-drain-{}.ndjson", Uuid::new_v4()));
++        let mut agent = scripted_close_agent(&capture, std::time::Duration::ZERO).await;
++        let ch = Uuid::new_v4();
++        let scope = thread_scope(ch, &"a".repeat(64));
++        agent.state.sessions.insert(scope.clone(), "rot-sess".into());
++        let mut pool = AgentPool::from_slots(vec![Some(agent)]);
++        let generation = pool.record_scope_owner(scope.clone(), 0);
++        let agent = pool.agents[0].as_mut().expect("idle test agent");
++        agent.state.set_scope_owner_generation(scope.clone(), generation);
++
++        let cleared = pool.invalidate_scope_session(&scope);
++        assert_eq!(cleared, 1);
++        pool.drain_idle_pending_closes().await;
++
++        let written = std::fs::read_to_string(&capture).expect("captured requests");
++        assert!(written.contains("session/close"));
++        assert!(written.contains("rot-sess"));
++        let idle = pool.agents[0].as_ref().expect("idle test agent");
++        assert!(idle.state.pending_closes.is_empty());
++        assert!(idle.state.sessions.is_empty());
++    }
++
++    #[tokio::test]
++    async fn close_dropped_sessions_is_bounded_when_adapter_silent() {
++        // Requirement: an adapter that never answers session/close must not
++        // hang the harness — the drain is bounded and carries on.
++        let acp = AcpClient::spawn(
++            "bash",
++            &["-c".into(), "read -r _line; sleep 30".into()],
++            &[],
++            false,
++        )
++        .await
++        .expect("spawn silent agent");
++        let mut agent = OwnedAgent {
++            index: 0,
++            acp,
++            state: SessionState::default(),
++            model_capabilities: None,
++            desired_model: None,
++            model_overridden: false,
++            desired_model_request_id: None,
++            desired_model_pending_ack: false,
++            startup_effort: None,
++            agent_name: "silent-close-test".into(),
++            goose_system_prompt_supported: None,
++            protocol_version: 2,
++        };
++        agent.acp.set_session_close_supported(true);
++        agent.state.pending_closes.push("leaking-sess".into());
++        let started = std::time::Instant::now();
++        close_dropped_sessions_bounded(&mut agent, Duration::from_millis(200)).await;
++        assert!(
++            started.elapsed() < Duration::from_secs(5),
++            "close must be bounded, took {:?}",
++            started.elapsed()
++        );
++        assert!(
++            agent.state.pending_closes.is_empty(),
++            "the outbox must drain even on failure"
++        );
++    }
++
++    #[tokio::test]
++    async fn close_dropped_sessions_skips_unsupported_adapter() {
++        // An adapter that did not advertise session/close gets no request: the
++        // outbox drains silently instead of erroring per session.
++        let capture = std::env::temp_dir()
++            .join(format!("buzz-acp-close-unsup-{}.ndjson", Uuid::new_v4()));
++        let mut agent = scripted_close_agent(&capture, std::time::Duration::ZERO).await;
++        agent.acp.set_session_close_supported(false);
++        agent.state.pending_closes.push("never-sent".into());
++        close_dropped_sessions_bounded(&mut agent, Duration::from_secs(1)).await;
++        assert!(
++            !capture.exists(),
++            "no session/close request may be written to an unsupported adapter"
++        );
++        assert!(agent.state.pending_closes.is_empty());
++    }
++
+     /// Insert a `task_map` entry so `agent_index` reads as checked-out (busy)
+     /// for the busy-owner predicate, mirroring an in-flight prompt task without
+     /// spawning a real one. `busy_scope` is the turn the worker is running.
+@@ -8966,10 +9302,10 @@ printf '%s\n' '{{"jsonrpc":"2.0","id":0,"result":{{"stopReason":"end_turn"}}}}'"
+ 
+         // Both turns return. Slot order must not make worker 0's old provider
+         // context claimable after worker 1 became the authoritative owner.
+-        pool.return_agent(replacement);
++        pool.return_agent(replacement).await;
+         pool.task_map
+             .retain(|_, meta| meta.agent_index != old_owner.index);
+-        pool.return_agent(old_owner);
++        pool.return_agent(old_owner).await;
+         assert!(
+             !pool.agents[0]
+                 .as_ref()
+-- 
+2.49.1
+
