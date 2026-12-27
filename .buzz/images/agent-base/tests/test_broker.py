@@ -121,6 +121,38 @@ class ExecTest(unittest.TestCase):
         self.assertEqual(os.listdir(d), [], "the tool work dir must be empty")
         self.assertEqual(os.stat(d).st_mode & 0o777, 0o700, "only the broker UID can enter the work dir")
 
+    def test_exec_output_capped_head_tail_and_dropped(self):
+        # The OOM the cap exists for (PulpBot's CloudWatch read, 2026-12-27):
+        # a wrapper whose output runs far past the cap must not be buffered
+        # whole. The head and the tail survive, the cut is marked in the
+        # stream, and the elided middle is counted.
+        old = server_mod.MAX_OUTPUT
+        server_mod.MAX_OUTPUT = 1024
+        try:
+            payload = bytes(range(256)) * 400  # 102400 bytes, position-traceable
+            with tempfile.NamedTemporaryFile() as f:
+                f.write(payload)
+                f.flush()
+                r = self.call("cat", [f.name])
+        finally:
+            server_mod.MAX_OUTPUT = old
+        self.assertEqual(r["exit"], 0)
+        out = base64.b64decode(r["stdout"])
+        self.assertTrue(out.startswith(payload[:512]), "the head must survive")
+        self.assertTrue(out.endswith(payload[-512:]), "the tail must survive")
+        self.assertIn(b"broker-server: stdout truncated at 1024 bytes", out)
+        self.assertEqual(r["stdout_dropped"], len(payload) - 1024)
+        self.assertEqual(r["stderr_dropped"], 0)
+        self.assertLessEqual(len(out), 1024 + 200, "the capped stream stays near the cap")
+
+    def test_exec_small_output_not_truncated(self):
+        # Below the cap nothing changes: full stream, zero dropped counts.
+        r = self.call("cat", ["-"], b"small but intact\n")
+        self.assertEqual(r["exit"], 0)
+        self.assertEqual(base64.b64decode(r["stdout"]), b"small but intact\n")
+        self.assertEqual(r["stdout_dropped"], 0)
+        self.assertEqual(r["stderr_dropped"], 0)
+
     def test_client_env_not_inherited(self):
         # The wrapper runs with the server's environment, never the caller's:
         # this request "exports" nothing (there is no env field at all), and a
@@ -194,6 +226,22 @@ class ExecTest(unittest.TestCase):
                 stdin=devnull, capture_output=True, env=self.client_env())
         self.assertEqual(proc.returncode, 0, proc.stderr)
         self.assertEqual(proc.stdout, b"")
+
+    def test_client_warns_when_output_truncated(self):
+        # The session must see the truncation, not just silently receive a
+        # shortened stream: broker-client repeats the dropped counts.
+        old = server_mod.MAX_OUTPUT
+        server_mod.MAX_OUTPUT = 64
+        try:
+            proc = subprocess.run(
+                [sys.executable, os.path.join(BASE, "broker-client"), "cat", "-"],
+                input=b"x" * 1000, capture_output=True,
+                env=dict(os.environ, BROKER_PORT=str(self.server.port)))
+        finally:
+            server_mod.MAX_OUTPUT = old
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn(b"stdout lost", proc.stderr)
+        self.assertIn(b"middle bytes to the cap", proc.stderr)
 
     def test_client_stdio_roundtrip(self):
         # broker-client --stdio as a real process, the way the jira-mcp stubs

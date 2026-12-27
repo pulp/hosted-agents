@@ -13,14 +13,18 @@ image carries, with the exact screening already reviewed.
 It listens on 127.0.0.1 only, which in a pod is reachable from the sibling
 containers and nobody else. Two endpoints:
 
-  POST /exec   {"tool", "argv", "stdin"} -> {"exit", "stdout", "stderr"}
+  POST /exec   {"tool", "argv", "stdin"} -> {"exit", "stdout", "stderr",
+                      "stdout_dropped", "stderr_dropped"}
       Runs one allowlisted wrapper (BROKER_TOOLS, a comma separated list the
       deployment sets) with the caller's argv and stdin, and returns its exit
       code and both streams base64 encoded. argv is a list of plain strings
-      (never a shell command line); stdin is at most MAX_STDIN bytes. The
-      wrapper inherits this server's environment (which the deployment
-      controls), never the caller's, so a session cannot retarget a
-      credential by exporting GITHUB_TOKEN_FILE or similar at the client.
+      (never a shell command line); stdin is at most MAX_STDIN bytes. Each
+      stream is capped at MAX_OUTPUT bytes (head and tail kept, the middle
+      elided and marked in the stream, its size in the *_dropped field), so
+      one huge output cannot exhaust the sidecar's memory. The wrapper
+      inherits this server's environment (which the deployment controls),
+      never the caller's, so a session cannot retarget a credential by
+      exporting GITHUB_TOKEN_FILE or similar at the client.
 
   POST /spawn  {"tool"} -> {"port"}
       Starts one allowlisted long-running stdio tool (BROKER_SPAWN_TOOLS,
@@ -55,6 +59,13 @@ MAX_ARGV = 256
 MAX_ARG = 64 * 1024
 MAX_STDIN = 10 * 1024 * 1024
 EXEC_TIMEOUT = int(os.environ.get("BROKER_EXEC_TIMEOUT", "900"))
+# Cap per output stream (stdout and stderr each). run_tool used to buffer a
+# wrapper's whole output before replying, so one large read (PulpBot's
+# CloudWatch log pull, 2026-12-27) OOM-killed the 512 MiB sidecar and every
+# credentialed call failed until it restarted. The cap keeps the head and the
+# tail of the stream and counts the elided middle, so the broker's peak stays
+# a small multiple of the cap no matter what the wrapper prints.
+MAX_OUTPUT = int(os.environ.get("BROKER_MAX_OUTPUT", str(16 * 1024 * 1024)))
 # The allowlist is a deployment decision, not a default: unset means no tool
 # may run, so a forgotten BROKER_TOOLS fails closed.
 TOOLS = [t for t in os.environ.get("BROKER_TOOLS", "").split(",") if t]
@@ -74,26 +85,100 @@ def b64(raw: bytes) -> str:
     return base64.b64encode(raw).decode("ascii")
 
 
-class ExecTimeout(Exception):
-    pass
+class Capped:
+    """A head+tail capped collector for one output stream.
+
+    Keeps the first half of the cap and the last half, counts the elided
+    middle, and marks the cut so the caller sees the stream was truncated.
+    Memory stays bounded no matter how much the wrapper writes.
+    """
+
+    def __init__(self, cap, name):
+        self.cap = cap
+        self.half = cap // 2
+        self.name = name
+        self.head = bytearray()
+        self.tail = bytearray()
+        self.dropped = 0
+
+    def feed(self, chunk):
+        if len(self.head) < self.half:
+            take = min(len(chunk), self.half - len(self.head))
+            self.head += chunk[:take]
+            chunk = chunk[take:]
+        if chunk:
+            self.tail += chunk
+            if len(self.tail) > self.half:
+                self.dropped += len(self.tail) - self.half
+                del self.tail[: len(self.tail) - self.half]
+
+    def result(self):
+        """(stream, dropped_bytes): the capped stream with a marker at the cut."""
+        if not self.dropped:
+            return bytes(self.head), 0
+        marker = (f"\nbroker-server: {self.name} truncated at "
+                  f"{self.cap} bytes, {self.dropped} middle bytes dropped\n").encode()
+        return bytes(self.head) + marker + bytes(self.tail), self.dropped
+
+
+def _drain(stream, capped):
+    """Read one pipe to EOF, feeding the capped collector as bytes arrive."""
+    fd = stream.fileno()
+    while True:
+        chunk = os.read(fd, 65536)
+        if not chunk:
+            break
+        capped.feed(chunk)
 
 
 def run_tool(tool, argv, stdin):
-    """Run one allowlisted wrapper with the caller's argv and stdin, capture both streams."""
+    """Run one allowlisted wrapper with the caller's argv and stdin, capture both streams capped."""
     try:
-        proc = subprocess.run(
+        proc = subprocess.Popen(
             [tool] + argv,
-            input=stdin,
-            cwd=WORK_DIR,
+            stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
-            timeout=EXEC_TIMEOUT,
+            cwd=WORK_DIR,
         )
-    except subprocess.TimeoutExpired:
-        raise ExecTimeout()
     except FileNotFoundError:
-        return 127, b"", f"broker-server: {tool} is not installed in this image".encode()
-    return proc.returncode, proc.stdout, proc.stderr
+        return 127, b"", f"broker-server: {tool} is not installed in this image".encode(), 0, 0
+    out_cap, err_cap = Capped(MAX_OUTPUT, "stdout"), Capped(MAX_OUTPUT, "stderr")
+    # Both pipes must be drained while the wrapper runs or a chatty one blocks
+    # on a full pipe, and stdin must be written from its own thread or a
+    # wrapper that ignores stdin can block the write past the timeout.
+    threads = [
+        threading.Thread(target=_drain, args=(proc.stdout, out_cap), daemon=True),
+        threading.Thread(target=_drain, args=(proc.stderr, err_cap), daemon=True),
+        threading.Thread(target=_write_stdin, args=(proc, stdin), daemon=True),
+    ]
+    for t in threads:
+        t.start()
+    try:
+        rc = proc.wait(timeout=EXEC_TIMEOUT)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        rc = proc.wait()
+        rc = 124
+        err_cap.feed(f"broker-server: {tool} timed out after {EXEC_TIMEOUT}s\n".encode())
+    for t in threads:
+        t.join(timeout=10)
+    out, out_dropped = out_cap.result()
+    err, err_dropped = err_cap.result()
+    return rc, out, err, out_dropped, err_dropped
+
+
+def _write_stdin(proc, stdin):
+    try:
+        if stdin:
+            proc.stdin.write(stdin)
+    except BrokenPipeError:
+        pass
+    finally:
+        try:
+            proc.stdin.close()
+        except BrokenPipeError:
+            pass
 
 
 class StdioRelay(threading.Thread):
@@ -106,9 +191,14 @@ class StdioRelay(threading.Thread):
         self.server.bind((BIND_HOST, 0))
         self.server.listen(1)
         self.port = self.server.getsockname()[1]
+        # The stdout and stderr pumps both write to this socket; without the
+        # lock two large frames sent at once could interleave (staff follow-up
+        # to the 2026-12-25 stdin fix, noted for the next broker change).
+        self._send_lock = threading.Lock()
 
     def _send(self, conn, channel, payload):
-        conn.sendall(bytes([channel]) + len(payload).to_bytes(4, "big") + payload)
+        with self._send_lock:
+            conn.sendall(bytes([channel]) + len(payload).to_bytes(4, "big") + payload)
 
     def _pump(self, conn, stream, channel):
         """stream -> conn on one channel; a zero length frame marks its end."""
@@ -269,11 +359,9 @@ class Handler(BaseHTTPRequestHandler):
         if len(argv) > MAX_ARGV or any(len(a) > MAX_ARG for a in argv) or len(stdin) > MAX_STDIN:
             self._reply(413, {"error": "argv or stdin too large"})
             return
-        try:
-            rc, out, err = run_tool(tool, argv, stdin)
-            self._reply(200, {"exit": rc, "stdout": b64(out), "stderr": b64(err)})
-        except ExecTimeout:
-            self._reply(200, {"exit": 124, "stdout": "", "stderr": b64(f"broker-server: {tool} timed out after {EXEC_TIMEOUT}s".encode())})
+        rc, out, err, out_dropped, err_dropped = run_tool(tool, argv, stdin)
+        self._reply(200, {"exit": rc, "stdout": b64(out), "stderr": b64(err),
+                          "stdout_dropped": out_dropped, "stderr_dropped": err_dropped})
 
 
 def main():

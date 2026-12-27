@@ -92,6 +92,15 @@ def oneshot(tool, argv):
     sys.stdout.buffer.flush()
     sys.stderr.buffer.write(base64.b64decode(resp.get("stderr", "")))
     sys.stderr.buffer.flush()
+    # The server caps each stream (BROKER_MAX_OUTPUT); say so here too so the
+    # truncation is visible even without reading the marker inside the stream.
+    dropped = []
+    for stream in ("stdout", "stderr"):
+        n = resp.get(f"{stream}_dropped", 0)
+        if n:
+            dropped.append(f"{stream} lost {n} middle bytes to the cap")
+    if dropped:
+        print("broker-client: " + "; ".join(dropped), file=sys.stderr)
     sys.exit(resp.get("exit", 1))
 
 
