@@ -6,6 +6,7 @@ import contextlib
 import importlib.machinery
 import io
 import importlib.util
+import json
 import os
 import subprocess
 import tempfile
@@ -523,12 +524,13 @@ class RateLimitCache(Repo):
         self.assertIn("rate limit", why)
         # the run stopped calling: the second GitHub read never happened
         self.assertEqual(len(calls), 1)
-        # a later run, after the window reset: fresh module, same cache dir, the row fills in
+        # a later run, after the window reset: fresh module, same cache dir, the row fills in.
+        # The reset time in the pause record is put in the past, so the pause ends by itself;
+        # the record is never deleted by hand.
         limited[0] = False
         ac2 = load()
         self.stub_github(ac2, limited, calls)
-        ac2._PAUSE["until"] = 0  # the reset has passed
-        os.remove(self.r / "cache" / "ratelimit.json")
+        (self.r / "cache" / "ratelimit.json").write_text(json.dumps({"until": time.time() - 1}))
         status, why, _ = ac2.check_commit(sha)
         self.assertEqual((status, why), ("OK", "auto (merge-bot-rh, change type auto for the role)"))
         # the run after that pays nothing: the cached lookups answer without the network
@@ -539,6 +541,89 @@ class RateLimitCache(Repo):
         status, why, _ = ac3.check_commit(sha)
         self.assertEqual(status, "OK")
         self.assertEqual(len(calls), before)
+
+    def test_an_answer_without_the_merged_pr_is_not_cached(self):
+        """Right after a merge GitHub can answer with no pull request yet: that answer must not
+        stand for the commit forever, so it is kept out of the cache and the next run asks again."""
+        ac = load()
+        calls = []
+
+        class Answer(io.BytesIO):
+            headers = {}
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                return False
+
+        def urlopen(req, timeout):
+            calls.append(req.full_url)
+            return Answer(b"[]")
+        ac.urllib.request.urlopen = urlopen
+        sha = "c" * 40
+        self.assertEqual(ac.commit_pulls(sha), ([], None))
+        self.assertEqual(ac.commit_pulls(sha), ([], None))
+        self.assertEqual(len(calls), 2)  # the empty answer was re-asked, not kept
+        self.assertFalse((self.r / "cache" / f"pulls-{sha}.json").exists())
+
+    def test_an_unverified_commit_answer_is_not_cached(self):
+        """A commit answer is kept only when verified: verification can lag the merge, so an
+        unverified answer is re-asked by the next run instead of standing forever."""
+        ac = load()
+        calls = []
+
+        class Answer(io.BytesIO):
+            headers = {}
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                return False
+
+        def urlopen(req, timeout):
+            calls.append(req.full_url)
+            return Answer(b'{"author": {"login": "hosted-pulp-bot"}, "committer": {"login": "web-flow"}, '
+                          b'"commit": {"verification": {"verified": false}}}')
+        ac.urllib.request.urlopen = urlopen
+        sha = "c" * 40
+        self.assertEqual(ac.commit_meta(sha), ("hosted-pulp-bot", "web-flow", False, None))
+        self.assertEqual(ac.commit_meta(sha), ("hosted-pulp-bot", "web-flow", False, None))
+        self.assertEqual(len(calls), 2)  # the unverified answer was re-asked, not kept
+        self.assertFalse((self.r / "cache" / f"meta-{sha}.json").exists())
+
+    def test_a_429_pauses_like_a_403(self):
+        """HTTP 429 is a limit too: the rest of the run makes no more calls and the pause is
+        remembered until GitHub's reset time (Retry-After, X-RateLimit-Reset, else a minute)."""
+        ac = load()
+        sha = "c" * 40
+        calls = []
+
+        def urlopen(req, timeout):
+            calls.append(req.full_url)
+            raise ac.urllib.error.HTTPError(req.full_url, 429, "Too Many Requests",
+                                            {"Retry-After": "30"}, None)
+        ac.urllib.request.urlopen = urlopen
+        self.assertIn("HTTP 429", ac.commit_pulls(sha)[1])
+        self.assertIn("rate limit", ac.commit_meta("d" * 40)[3])  # no second call was made
+        self.assertEqual(len(calls), 1)
+        self.assertLessEqual(ac._PAUSE["until"], time.time() + 31)  # Retry-After: 30, not the whole hour
+        rec = json.loads((self.r / "cache" / "ratelimit.json").read_text())
+        self.assertGreater(rec["until"], time.time())
+
+    def test_a_403_with_retry_after_pauses(self):
+        """A 403 carrying Retry-After is a limit even when its body does not say "rate limit"."""
+        ac = load()
+        calls = []
+
+        def urlopen(req, timeout):
+            calls.append(req.full_url)
+            raise ac.urllib.error.HTTPError(req.full_url, 403, "Forbidden", {"Retry-After": "45"}, None)
+        ac.urllib.request.urlopen = urlopen
+        self.assertIn("HTTP 403 (budget spent", ac.commit_pulls("c" * 40)[1])
+        self.assertEqual(len(calls), 1)  # the pause stopped the next call
+        self.assertLessEqual(ac._PAUSE["until"], time.time() + 46)
 
 
 class ChangeTypesParser(unittest.TestCase):

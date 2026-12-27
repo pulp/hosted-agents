@@ -140,9 +140,11 @@ Configuration, all from the environment:
                      can read APPROVAL_CHANNELS. It only reads.
   APPROVAL_CACHE     absolute directory for the GitHub lookups' cache and the
                      rate-limit pause record; unset means no cache (each run
-                     pays for every lookup again, CI's shape). Only successful
-                     lookups are kept, keyed by commit sha, so a sha costs a
-                     call once, ever; refusals are never cached.
+                     pays for every lookup again, CI's shape). Only complete
+                     lookups are kept, keyed by commit sha: a pulls answer
+                     that holds the merged pull request, a commit answer that
+                     is verified, so a sha costs a call once, ever; refusals
+                     and incomplete answers are never cached.
 """
 import fnmatch
 import hashlib
@@ -427,7 +429,12 @@ def commit_pulls(sha):
               "head": {"sha": ((p.get("head") or {}).get("sha")),
                        "repo": {"full_name": (((p.get("head") or {}).get("repo") or {}).get("full_name"))}}}
              for p in data if isinstance(p, dict)]
-    _cache_write(f"pulls-{sha}.json", {"t": time.time(), "pulls": pulls})
+    # Only an answer that already holds this commit's merged pull request is kept:
+    # asked right after a merge, GitHub can answer with no pull request yet, and
+    # an empty or incomplete answer must not stand for the commit forever
+    # (Brian's Claude's review of #225, 2026-12-27).
+    if any(p.get("merge_commit_sha") == sha for p in pulls):
+        _cache_write(f"pulls-{sha}.json", {"t": time.time(), "pulls": pulls})
     return pulls, None
 
 
@@ -511,6 +518,18 @@ def _set_pause(reset):
     _cache_write("ratelimit.json", {"until": until})
 
 
+def _pause_until(headers):
+    """The epoch the budget resets at, from the reply's headers: X-RateLimit-Reset, else
+    Retry-After (seconds from now), else None (a refusal with neither pauses a minute)."""
+    reset = (headers or {}).get("X-RateLimit-Reset")
+    if reset and str(reset).strip().isdigit() and int(reset) > time.time():
+        return int(reset)
+    retry = (headers or {}).get("Retry-After")
+    if retry and str(retry).strip().isdigit():
+        return int(time.time() + int(str(retry).strip()))
+    return None
+
+
 def _github_get(url):
     """(parsed reply, None), or (None, why) the row turns UNKNOWN with."""
     limited, why = _rate_limited()
@@ -532,9 +551,15 @@ def _github_get(url):
             body = e.read().decode("utf-8", "replace")
         except Exception:
             body = ""
+        headers = e.headers or {}
+        retry_after = (headers.get("Retry-After") or "").strip().isdigit()
+        # A 429 and a 403 carrying Retry-After are limits too, not just a 403 that
+        # says "rate limit" in its body (Brian's Claude's review of #225, 2026-12-27).
+        if e.code == 429 or retry_after:
+            _set_pause(_pause_until(headers))
+            return None, f"GitHub API: HTTP {e.code} (budget spent; a later run fills this row in)"
         if e.code == 403 and "rate limit" in f"{e.reason} {body}".lower():
-            reset = (e.headers or {}).get("X-RateLimit-Reset")
-            _set_pause(int(reset) if reset and reset.isdigit() else None)
+            _set_pause(_pause_until(headers))
             return None, "GitHub API: HTTP 403 rate limit (budget spent; a later run fills this row in)"
         return None, f"GitHub API: HTTP {e.code} {e.reason}"
     except Exception as e:  # network, odd JSON: all fail closed
@@ -948,7 +973,11 @@ def commit_meta(sha):
                 "verified": bool(data["commit"]["verification"]["verified"])}
     except (KeyError, TypeError) as e:
         return None, None, None, f"GitHub API: odd answer ({type(e).__name__})"
-    _cache_write(f"meta-{sha}.json", {"t": time.time(), "meta": meta})
+    # Only a verified answer is kept: verification can lag the merge, so an
+    # unverified answer must not stand for the commit forever (Brian's Claude's
+    # review of #225, 2026-12-27).
+    if meta["verified"]:
+        _cache_write(f"meta-{sha}.json", {"t": time.time(), "meta": meta})
     return meta["author"], meta["committer"], meta["verified"], None
 
 
