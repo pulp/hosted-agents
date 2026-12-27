@@ -395,6 +395,8 @@ class SelfReview(Repo):
         sha = "c" * 40
 
         class Answer(io.BytesIO):
+            headers = {}
+
             def __enter__(self):
                 return self
 
@@ -418,14 +420,125 @@ class SelfReview(Repo):
             mode.append("ok")
             self.assertEqual(ac.bound_author(sha, "12", "h" * 40), ("12", "bmbouter", None))
             mode.append("403")
-            self.assertEqual(ac.bound_author(sha, "12", None), ("12", None, "GitHub API: HTTPError"))
+            self.assertEqual(ac.bound_author(sha, "12", None),
+                             ("12", None, "GitHub API: HTTP 403 rate limit (budget spent; a later run fills this row in)"))
+            ac._PAUSE["until"] = 0  # a later run, after the window reset
             mode.append("nouser")
-            self.assertEqual(ac.bound_author(sha, "12", None), ("12", None, "GitHub API: odd answer (KeyError)"))
+            self.assertEqual(ac.bound_author(sha, "12", None), ("12", None, "no author in the API answer"))
             mode.append("notalist")
             self.assertEqual(ac.bound_author(sha, None, None), (None, None, "GitHub API: not a list of pulls"))
         finally:
             ac.urllib.request.urlopen = saved
         self.assertEqual(seen[0], (f"https://api.github.com/repos/pulp/hosted-agents/commits/{sha}/pulls", None, 20))
+
+    def test_a_spent_budget_stops_the_calls_until_it_resets(self):
+        """Once GitHub refuses a call for the rate limit, the rest of the run makes no more calls:
+        every remaining row says the same thing instead of burning the window on refusals."""
+        ac = load()
+        sha = "c" * 40
+        calls = []
+
+        class Answer(io.BytesIO):
+            headers = {}
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                return False
+
+        def urlopen(req, timeout):
+            calls.append(req.full_url)
+            raise ac.urllib.error.HTTPError(req.full_url, 403, "rate limited", {}, None)
+        ac.urllib.request.urlopen, saved = urlopen, ac.urllib.request.urlopen
+        try:
+            self.assertEqual(ac.commit_pulls("d" * 40)[1],
+                             "GitHub API: HTTP 403 rate limit (budget spent; a later run fills this row in)")
+            self.assertIn("rate limit", ac.commit_meta("e" * 40)[3])
+            self.assertEqual(calls, [f"https://api.github.com/repos/pulp/hosted-agents/commits/{'d' * 40}/pulls"])
+            self.assertGreater(ac._PAUSE["until"], time.time())  # a later run is paused too, until the reset
+        finally:
+            ac.urllib.request.urlopen = saved
+
+
+class RateLimitCache(Repo):
+    """The 60 unauthenticated calls an hour run out mid-audit (2026-12-27): a limited reply
+    leaves the row UNKNOWN, the run stops calling, and a later run fills the row in, helped
+    by the cache of the lookups that already succeeded (Brian's Claude's item 3)."""
+
+    def setUp(self):
+        super().setUp()
+        cfg = self.r / ".buzz/config/merge-bot"
+        cfg.mkdir(parents=True)
+        (cfg / "change-types.yaml").write_text(CONFIG.read_text())
+        (self.r / ".buzz/staff").mkdir(parents=True)
+        (self.r / ".buzz/staff/promises.md").write_text("x\n")
+        git(self.r, "add", ".buzz")
+        git(self.r, "commit", "-q", "-m", "config")
+        os.environ["APPROVAL_CACHE"] = str(self.r / "cache")
+
+    def tearDown(self):
+        os.environ.pop("APPROVAL_CACHE", None)
+        super().tearDown()
+
+    def bot_squash(self):
+        git(self.r, "checkout", "-q", "-b", "pr")
+        (self.r / ".buzz/staff/promises.md").write_text("y\n")
+        git(self.r, "commit", "-q", "-am", "pr change")
+        head = git(self.r, "rev-parse", "HEAD")
+        git(self.r, "checkout", "-q", "main")
+        return head, self.squash(head, "Reviews: none required (auto, checks passed)",
+                                 subject="merge-bot-rh merged #12 at x (#12)")
+
+    def stub_github(self, ac, limited, calls):
+        class Answer(io.BytesIO):
+            headers = {}
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                return False
+
+        def urlopen(req, timeout):
+            calls.append(req.full_url)
+            if limited[-1]:
+                raise ac.urllib.error.HTTPError(req.full_url, 403, "rate limited", {}, None)
+            if req.full_url.endswith("/pulls"):
+                sha = req.full_url.rsplit("/", 2)[-2]
+                return Answer(b'[{"number": 12, "user": {"login": "hosted-pulp-bot"}, '
+                              b'"merge_commit_sha": "' + sha.encode() + b'", "head": {"sha": "'
+                              + b"h" * 40 + b'", "repo": {"full_name": "pulp/hosted-agents"}}}]')
+            return Answer(b'{"author": {"login": "hosted-pulp-bot"}, "committer": {"login": "web-flow"}, '
+                          b'"commit": {"verification": {"verified": true}}}')
+        ac.urllib.request.urlopen = urlopen
+
+    def test_a_limited_reply_leaves_a_row_unknown_and_a_later_run_fills_it_in(self):
+        head, sha = self.bot_squash()
+        limited, calls = [True], []
+        ac = load()
+        self.stub_github(ac, limited, calls)
+        status, why, _ = ac.check_commit(sha)
+        self.assertEqual(status, "UNKNOWN")
+        self.assertIn("rate limit", why)
+        # the run stopped calling: the second GitHub read never happened
+        self.assertEqual(len(calls), 1)
+        # a later run, after the window reset: fresh module, same cache dir, the row fills in
+        limited[0] = False
+        ac2 = load()
+        self.stub_github(ac2, limited, calls)
+        ac2._PAUSE["until"] = 0  # the reset has passed
+        os.remove(self.r / "cache" / "ratelimit.json")
+        status, why, _ = ac2.check_commit(sha)
+        self.assertEqual((status, why), ("OK", "auto (merge-bot-rh, change type auto for the role)"))
+        # the run after that pays nothing: the cached lookups answer without the network
+        limited[0] = True
+        ac3 = load()
+        self.stub_github(ac3, limited, calls)
+        before = len(calls)
+        status, why, _ = ac3.check_commit(sha)
+        self.assertEqual(status, "OK")
+        self.assertEqual(len(calls), before)
 
 
 class ChangeTypesParser(unittest.TestCase):

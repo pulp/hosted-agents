@@ -36,8 +36,13 @@ fi
 # exempt every commit. Unset them here so approval-check uses its own baked defaults;
 # the env file sets the approver list, GM key, channels and scope (sourcing it
 # overwrites any ambient SCOPE_PATHS, so a session cannot narrow the scope either).
+# APPROVAL_CACHE is set to a fixed path on the state volume after the ambient value is
+# cleared: the GitHub lookups' cache and rate-limit pause must survive the run (the
+# daily rerun fills UNKNOWN rows in against the fresh 60-call budget, helped by the
+# lookups already cached), and a session must not point the cache elsewhere.
 out=$( set -a; . /opt/agent/approval-check-pulpservice.env; set +a; export MODE=warn
-  unset EXEMPT_PATHS CLOCK_SLACK BUZZ
+  unset EXEMPT_PATHS CLOCK_SLACK BUZZ APPROVAL_CACHE
+  export APPROVAL_CACHE=/state/work/.approval-check-cache
   cd "$tmp/hosted-agents" && /usr/local/bin/approval-check --since yesterday 2>&1 )
 rc=$?
 rm -rf "$tmp"
