@@ -51,7 +51,7 @@ spec:
       # no credential Secret (leak-proofing, staff 05d32ac1): its GitHub access
       # is only this broker.
       - name: broker
-        image: ghcr.io/pulp/buzz-agent-cos-rh@sha256:f68efa2cd75655f1e640306efdffc89f6de837d751dacd634a61372925ac36dd  # v0.2.11, registry digest
+        image: ghcr.io/pulp/buzz-agent-cos-rh@sha256:8dd59cf4612051a682b73e156e960a26cdd89b031e586763a637aa3ca7435d7d  # v0.2.12, registry digest
         imagePullPolicy: IfNotPresent
         command:
         - /usr/local/bin/broker-start
@@ -159,7 +159,7 @@ spec:
         # buzz-agent-cos-rh-v0.2.4 (base v0.3.4, the broker reach fixes),
         # pinned by registry digest like the other agents. Ends cos-tick's
         # 404 on promises.md: v0.2.2 predates the move to pulp/hosted-agents.
-        image: ghcr.io/pulp/buzz-agent-cos-rh@sha256:f68efa2cd75655f1e640306efdffc89f6de837d751dacd634a61372925ac36dd  # v0.2.11, registry digest
+        image: ghcr.io/pulp/buzz-agent-cos-rh@sha256:8dd59cf4612051a682b73e156e960a26cdd89b031e586763a637aa3ca7435d7d  # v0.2.12, registry digest
         imagePullPolicy: IfNotPresent
         securityContext:
           allowPrivilegeEscalation: false
@@ -170,7 +170,7 @@ spec:
         - name: AGENT_SLUG
           value: cos-rh
         - name: AGENT_REVISION
-          value: v0.2.11
+          value: v0.2.12
         - name: AGENT_DEFINITION_REPO
           value: https://github.com/pulp/hosted-agents.git
         - name: AGENT_DEFINITION_REF
@@ -236,8 +236,13 @@ spec:
         # unblocks count.
         - name: PROMISE_WATCHER_KEY
           value: 296e273366e36bc1209e0ca4117e0a9aca6803cf678d1390efd36c2e2ea6051f
-        - name: PRESTOP
-          value: '1'
+        # PRESTOP stays unset with the new agent-base below: its fast stop
+        # replaces the preStop drain, and the lifecycle hook below stays a
+        # no-op because its guard tests PRESTOP.
+        # Idle sessions end after 4 hours (14400 s) under the same fast
+        # stop, so a restart does not wait on a session idle for hours.
+        - name: BUZZ_ACP_IDLE_SESSION_TTL
+          value: '14400'
         lifecycle:
           preStop:
             exec:
