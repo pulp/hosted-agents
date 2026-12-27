@@ -26,15 +26,19 @@ says who merged.
 
 Anything else is printed as a HAND MERGE line with the reason. Warn mode:
 this lists, it never blocks, and it exits 0 unless the clone or the relay
-lookup itself fails (CHECK FAILED), the same shape as audit-approvals.
+lookup itself fails (CHECK FAILED), the same shape as audit-approvals. The
+relay is read page by page (the relay caps one call at 200 messages, which
+on a busy day is not a whole day of #staff); a page that fails, or history
+that does not reach back to a day before the oldest commit checked, is
+CHECK FAILED too, never a HAND MERGE a false alarm would drown out.
 
 One read only identity (auditor-rh): the repo is public, so the clone needs
 no credential, and the relay lookups use the auditor's own membership. It
 only reads.
 
 Test hook: `audit-merge-commit SKIPCLONE <dir>` audits <dir> instead of
-cloning (run from its parent, logs against HEAD), and BUZZ_BIN=echo makes
-the relay lookup a no-op stub for the offline tests.
+cloning (run from its parent, logs against HEAD), and BUZZ_BIN points the
+relay reads at a stub for the offline tests.
 """
 import json
 import os
@@ -48,7 +52,9 @@ REPO = "pulp/hosted-agents"
 STAFF_CHANNEL = os.environ.get(
     "STAFF_CHANNEL", "ab32a1ee-7b21-4187-a556-de579d1c6a7a")
 BUZZ = os.environ.get("BUZZ_BIN", "buzz")
-REVIEW_LIMIT = os.environ.get("REVIEW_LIMIT", "500")
+PAGE_SIZE = int(os.environ.get("PAGE_SIZE", "200"))
+MAX_PAGES = int(os.environ.get("MAX_PAGES", "100"))
+DAY_S = 86400
 CLONE_TIMEOUT_S = 120
 
 # merge_message() in merge_bot_rh.py writes these; the shapes are load-bearing.
@@ -63,28 +69,61 @@ def die_check_failed(why):
     sys.exit(1)
 
 
-def relay_events():
-    """Id -> first content line of every recent message in the staff channel."""
+def fetch_page(before):
+    """One relay page: the PAGE_SIZE newest staff messages older than `before`
+    (None means newest first). Dies CHECK FAILED on any failure."""
+    cmd = [BUZZ, "messages", "get", "--channel", STAFF_CHANNEL,
+           "--limit", str(PAGE_SIZE)]
+    if before is not None:
+        cmd += ["--before", str(int(before))]
     try:
-        p = subprocess.run(
-            [BUZZ, "messages", "get", "--channel", STAFF_CHANNEL,
-             "--limit", REVIEW_LIMIT],
-            capture_output=True, text=True, timeout=120)
+        p = subprocess.run(cmd, capture_output=True, text=True, timeout=120)
     except (subprocess.TimeoutExpired, OSError) as e:
         die_check_failed(f"buzz messages get failed: {e}")
     if p.returncode != 0:
         die_check_failed(f"buzz messages get failed: {p.stderr.strip()}")
-    if not (p.stdout or "").strip():
-        return {}
     try:
-        events = json.loads(p.stdout or "[]")
+        return json.loads((p.stdout or "").strip() or "[]")
     except json.JSONDecodeError as e:
         die_check_failed(f"buzz messages get output unreadable: {e}")
+
+
+def relay_events(oldest_needed):
+    """Id -> first content line of every staff message newer than
+    `oldest_needed` (a unix timestamp).
+
+    The relay caps one call at 200 messages, which on a busy day is not a
+    whole day of #staff, so this reads page by page with --before until the
+    oldest message seen is older than `oldest_needed` (a review line can be
+    older than the merge, so callers pass a timestamp a day further back).
+    A page that fails, or history that never reaches that far back, means the
+    relay could not be read well enough to check anything: CHECK FAILED,
+    never a HAND MERGE that a false alarm would drown out."""
     out = {}
-    for ev in events:
-        first = (ev.get("content") or "").splitlines()[0:1]
-        out[str(ev.get("id", "")).lower()] = first[0] if first else ""
-    return out
+    before = None
+    for _ in range(MAX_PAGES):
+        events = fetch_page(before)
+        if not events:
+            die_check_failed(
+                f"relay history ends before {(before or 0):.0f}, cannot read "
+                f"back to {oldest_needed:.0f}")
+        oldest = None
+        for ev in events:
+            eid = str(ev.get("id", "")).lower()
+            ts = ev.get("created_at")
+            if not eid or not isinstance(ts, (int, float)) or ts < 0:
+                die_check_failed("relay message unreadable (no id or created_at)")
+            first = (ev.get("content") or "").splitlines()[0:1]
+            out[eid] = first[0] if first else ""
+            oldest = ts if oldest is None else min(oldest, ts)
+        if oldest <= oldest_needed:
+            return out
+        if before is not None and oldest >= before:
+            die_check_failed("relay paging stopped advancing")
+        before = oldest
+    die_check_failed(
+        f"more than {MAX_PAGES} pages of staff messages, cannot read "
+        f"back to {oldest_needed:.0f}")
 
 
 def check_commit(sha, author, raw_body, events):
@@ -136,24 +175,37 @@ def main(argv):
         repo_dir = f"{tmp}/hosted-agents"
 
     try:
-        events = relay_events()
         log = subprocess.run(
             ["git", "-C", repo_dir, "log", "--first-parent", "--since=yesterday",
-             "--format=%H%x1f%an%x1f%B%x1e", "HEAD" if not tmp else "origin/main"],
+             "--format=%H%x1f%an%x1f%ct%x1f%B%x1e", "HEAD" if not tmp else "origin/main"],
             capture_output=True, text=True, timeout=60, check=True).stdout
     except (subprocess.SubprocessError, OSError) as e:
         shutil.rmtree(tmp, ignore_errors=True)
         die_check_failed(f"git log failed: {e}")
 
-    findings = []
+    records = []
     for record in log.split("\x1e"):
         record = record.strip("\n")
         if not record:
             continue
         try:
-            sha, author, raw_body = record.split("\x1f", 2)
+            sha, author, ct, raw_body = record.split("\x1f", 3)
         except ValueError:
+            shutil.rmtree(tmp, ignore_errors=True)
             die_check_failed("git log record unreadable")
+        records.append((sha, author, ct, raw_body))
+
+    if records:
+        # A review line can be older than the merge it approves, so read the
+        # relay back to a day before the oldest commit being checked.
+        oldest_needed = min(int(r[2]) for r in records) - DAY_S
+        events = relay_events(oldest_needed)
+    else:
+        events = {}
+        print("main merges: no first-parent commits since yesterday")
+
+    findings = []
+    for sha, author, ct, raw_body in records:
         subject, reason = check_commit(sha, author, raw_body, events)
         if reason:
             findings.append(f"HAND MERGE: {sha} {author} [{reason}] {subject}")
@@ -162,7 +214,7 @@ def main(argv):
         shutil.rmtree(tmp, ignore_errors=True)
     for line in findings:
         print(line)
-    if not findings:
+    if not findings and records:
         print("main merges: every first-parent commit since yesterday carries a "
               "verified merge-bot-rh merge record")
     return 0

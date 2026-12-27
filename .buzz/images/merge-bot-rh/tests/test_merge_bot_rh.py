@@ -123,6 +123,56 @@ class Reviews(unittest.TestCase):
         self.assertEqual(len(got), 1)
 
 
+class ReviewEventsPaging(unittest.TestCase):
+    """review_events pages with --before: the relay caps one call at 200
+    messages, so a review line buried under a busy day was never read."""
+
+    NOW = 1_700_000_000
+
+    def fake_run(self, events):
+        calls = []
+
+        def run(cmd, **kw):
+            calls.append(cmd)
+            before = int(cmd[cmd.index("--before") + 1]) if "--before" in cmd else None
+            limit = int(cmd[cmd.index("--limit") + 1])
+            page = [e for e in events if before is None or e["created_at"] < before][:limit]
+            return mock.Mock(returncode=0, stdout=json.dumps(page))
+
+        return run, calls
+
+    def test_a_review_line_past_the_first_page_is_read(self):
+        events = [{"id": f"{i:064x}", "created_at": self.NOW - i} for i in range(600)]
+        events.append({"id": "f" * 64, "created_at": self.NOW - 7 * 86400})
+        run, calls = self.fake_run(events)
+        with mock.patch.object(m.subprocess, "run", run):
+            got = m.review_events([CH], now=self.NOW)
+        self.assertGreaterEqual(len(calls), 3)  # it paged, not one call
+        self.assertEqual(len(got), 601)
+
+    def test_it_stops_once_the_lookback_is_covered(self):
+        events = [{"id": f"{i:064x}", "created_at": self.NOW - i} for i in range(50)]
+        events.append({"id": "f" * 64, "created_at": self.NOW - 7 * 86400})
+        run, calls = self.fake_run(events)
+        with mock.patch.object(m.subprocess, "run", run):
+            m.review_events([CH], now=self.NOW)
+        self.assertEqual(len(calls), 1)  # one page covered the whole window
+
+    def test_a_failing_page_raises(self):
+        run, _ = self.fake_run([])
+        with mock.patch.object(m.subprocess, "run", mock.Mock(returncode=1, stderr="x")):
+            with self.assertRaises(RuntimeError):
+                m.review_events([CH], now=self.NOW)
+
+    def test_history_short_of_the_lookback_is_logged_not_hidden(self):
+        m._tally.clear()
+        events = [{"id": f"{i:064x}", "created_at": self.NOW - i} for i in range(50)]
+        run, _ = self.fake_run(events)  # nothing a week old: the pages run out
+        with mock.patch.object(m.subprocess, "run", run), mock.patch.object(m, "log") as lg:
+            m.review_events([CH], now=self.NOW)
+        self.assertTrue(any("without reaching" in " ".join(map(str, a)) for a in lg.call_args_list))
+
+
 class LoginRoles(unittest.TestCase):
     def test_the_shared_login_is_cos_rh_and_bmbouter_is_brians_claude(self):
         self.assertEqual(ORG["logins"]["hosted-pulp-bot"], "cos-rh")

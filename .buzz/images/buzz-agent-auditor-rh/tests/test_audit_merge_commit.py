@@ -5,11 +5,15 @@
 # line, and review event ids that resolve to real review lines in the relay).
 # The script's SKIPCLONE hook points it at a local repo instead of cloning,
 # and a fake buzz on BUZZ_BIN answers the relay lookup, so these run offline.
+# The fake relay caps each call at 200 messages and answers --before, like
+# the real one, so the paging is exercised: a review line on page 3 is found,
+# and history that stops too early is CHECK FAILED, never a HAND MERGE.
 import json
 import os
 import stat
 import subprocess
 import tempfile
+import time
 import unittest
 
 BASE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -18,6 +22,21 @@ SCRIPT = os.path.join(BASE, "bin", "audit-merge-commit")
 HEAD = "b5e1d684d3348e06e57acf3ff6eb317d02dc056a"
 OTHER_SHA = "a" * 40
 EVENT_ID = "c" * 64
+OLD_TS = 1_000_000_000  # older than any commit minus a day
+
+FAKE_BUZZ = """#!/usr/bin/env python3
+import json, os, sys
+args = sys.argv[1:]
+limit = int(args[args.index("--limit") + 1])
+before = None
+if "--before" in args:
+    before = int(args[args.index("--before") + 1])
+with open(os.environ["RELAY_FILE"]) as f:
+    events = json.load(f)
+if before is not None:
+    events = [e for e in events if e["created_at"] < before]
+print(json.dumps(events[:limit]))
+"""
 
 
 def bot_message(number=127, sha=HEAD, events=None, auto=False):
@@ -39,11 +58,14 @@ class TestAuditMergeCommit(unittest.TestCase):
         subprocess.run(["git", "init", "-q", "-b", "main", self.tmp], check=True)
         subprocess.run(["git", "-C", self.tmp, "config", "user.email", "t@t"], check=True)
         subprocess.run(["git", "-C", self.tmp, "config", "user.name", "t"], check=True)
-        # A fake buzz that answers the relay lookup with the events below.
+        # A fake buzz that answers the relay pages from a file, newest first,
+        # at most --limit per call, honouring --before like the real relay.
         self.buzz = os.path.join(self.parent, "fake-buzz")
-        self.relay = {}
-        self.set_relay({})
+        self.relay_file = os.path.join(self.parent, "relay.json")
+        with open(self.buzz, "w") as f:
+            f.write(FAKE_BUZZ)
         os.chmod(self.buzz, os.stat(self.buzz).st_mode | stat.S_IEXEC)
+        self.set_relay({})
 
     def commit(self, message, author="Hosted Pulp Bot"):
         f = os.path.join(self.tmp, "f")
@@ -53,15 +75,26 @@ class TestAuditMergeCommit(unittest.TestCase):
         subprocess.run(["git", "-C", self.tmp, "-c", f"user.name={author}",
                         "commit", "-q", "-m", message], check=True)
 
-    def set_relay(self, events):
-        self.relay = events
-        with open(self.buzz, "w") as f:
-            f.write("#!/usr/bin/env python3\n"
-                    "import json, sys\n"
-                    f"print({json.dumps(json.dumps(list(events.values())))})\n")
+    def set_relay(self, events, fill_old=True, now=None):
+        """events: id -> event dict (created_at defaults to now, one second
+        apart, newest first as dict order). fill_old adds one message far
+        older than anything checked, so the pages reach back far enough."""
+        now = int(time.time()) if now is None else now
+        full = []
+        for i, ev in enumerate(events.values()):
+            ev = dict(ev)
+            ev.setdefault("id", list(events)[i])
+            ev.setdefault("created_at", now - i)
+            full.append(ev)
+        if fill_old:
+            full.append({"id": "f" * 64, "kind": 9, "content": "old filler",
+                         "created_at": OLD_TS})
+        full.sort(key=lambda e: e["created_at"], reverse=True)
+        with open(self.relay_file, "w") as f:
+            json.dump(full, f)
 
     def run_script(self):
-        env = dict(os.environ, BUZZ_BIN=self.buzz)
+        env = dict(os.environ, BUZZ_BIN=self.buzz, RELAY_FILE=self.relay_file)
         return subprocess.run(["python3", SCRIPT, "SKIPCLONE", "repo"],
                               capture_output=True, text=True, cwd=self.parent,
                               env=env)
@@ -81,6 +114,46 @@ class TestAuditMergeCommit(unittest.TestCase):
         self.commit(bot_message(auto=True))
         r = self.run_script()
         self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertNotIn("HAND MERGE", r.stdout)
+
+    def test_review_line_on_page_3_is_found(self):
+        # 200 messages per page; the review line sits behind two full pages
+        # of newer traffic, so the old single call never saw it.
+        now = int(time.time())
+        events = {}
+        for i in range(600):
+            events[f"{i:064x}"] = {"id": f"{i:064x}", "kind": 9,
+                                   "content": f"traffic {i}",
+                                   "created_at": now - 60 - i}
+        events[EVENT_ID] = {"id": EVENT_ID, "kind": 9,
+                            "content": f"review: pulp/hosted-agents#127 {HEAD} approve",
+                            "created_at": now - 60 - 450}
+        self.set_relay(events)
+        self.commit(bot_message(events=[EVENT_ID]))
+        r = self.run_script()
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertNotIn("HAND MERGE", r.stdout)
+        self.assertIn("verified merge-bot-rh merge record", r.stdout)
+
+    def test_history_that_stops_too_early_is_check_failed(self):
+        # No old filler: the pages run out before a day before the oldest
+        # commit, so nothing can be verified. That must be CHECK FAILED,
+        # never a HAND MERGE a real one could hide behind.
+        self.set_relay({}, fill_old=False)
+        self.commit(bot_message(events=[EVENT_ID]))
+        r = self.run_script()
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertIn("CHECK FAILED", r.stdout)
+        self.assertNotIn("HAND MERGE", r.stdout)
+
+    def test_a_failing_page_is_check_failed(self):
+        with open(self.buzz, "w") as f:
+            f.write("#!/usr/bin/env python3\nimport sys\nsys.exit(1)\n")
+        os.chmod(self.buzz, os.stat(self.buzz).st_mode | stat.S_IEXEC)
+        self.commit(bot_message(events=[EVENT_ID]))
+        r = self.run_script()
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertIn("CHECK FAILED", r.stdout)
         self.assertNotIn("HAND MERGE", r.stdout)
 
     def test_review_event_missing_from_relay_flagged(self):

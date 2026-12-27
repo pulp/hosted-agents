@@ -52,7 +52,9 @@ TYPES_PATH = ".buzz/config/merge-bot/change-types.yaml"
 ROSTER_PATH = ".buzz/config/merge-bot/roster.yaml"
 POLL_S = int(os.environ.get("POLL_S", "60"))
 CLOCK_SLACK_S = 300
-REVIEW_LIMIT = int(os.environ.get("REVIEW_LIMIT", "500"))
+REVIEW_PAGE = int(os.environ.get("REVIEW_PAGE", "200"))
+REVIEW_LOOKBACK_S = int(os.environ.get("REVIEW_LOOKBACK_S", str(7 * 86400)))
+MAX_PAGES = int(os.environ.get("MAX_PAGES", "100"))
 MARK = "<!-- merge-bot-rh -->"
 # Only these paths are the bot's business; a pull request with any other file is left alone (with one comment when
 # it mixes the two, in decide_one). They are the paths its change types can match (change-types.yaml), so the bot and
@@ -683,14 +685,42 @@ def changed_files(pr):
 
 # ---------- Buzz ----------
 
-def review_events(channels):
+def review_events(channels, now=None):
+    """Every review-line candidate in the review channels, read page by page.
+
+    The relay caps one call at 200 messages, which on a busy day is not a
+    whole review window, so this pages with --before back to REVIEW_LOOKBACK_S
+    ago. A channel read that fails raises (the pass errors and nothing merges,
+    the safe side); a channel that never reaches that far back is logged and
+    what was read is used, so a busy window drops approvals with a word, not
+    silently."""
+    now = time.time() if now is None else now
     out = []
     for ch in channels:
-        p = subprocess.run([BUZZ, "messages", "get", "--channel", ch, "--limit", str(REVIEW_LIMIT)],
-                           capture_output=True, text=True, timeout=120)
-        if p.returncode != 0:
-            raise RuntimeError(f"buzz messages get {ch} failed")
-        out.extend(json.loads(p.stdout or "[]"))
+        before, pages, reached = None, 0, False
+        while pages < MAX_PAGES:
+            pages += 1
+            cmd = [BUZZ, "messages", "get", "--channel", ch, "--limit", str(REVIEW_PAGE)]
+            if before is not None:
+                cmd += ["--before", str(int(before))]
+            p = subprocess.run(cmd, capture_output=True, text=True, timeout=120)
+            if p.returncode != 0:
+                raise RuntimeError(f"buzz messages get {ch} failed")
+            events = json.loads(p.stdout or "[]")
+            if not events:
+                break
+            out.extend(events)
+            stamps = [int(e.get("created_at") or 0) for e in events]
+            oldest = min(stamps)
+            if oldest <= now - REVIEW_LOOKBACK_S:
+                reached = True
+                break
+            if before is not None and oldest >= before:
+                break  # the page did not move; nothing older is coming
+            before = oldest
+        if not reached:
+            log(f"{ch}: read {pages} page(s) without reaching {REVIEW_LOOKBACK_S} s back; "
+                f"review lines older than what was read are not seen")
     return out
 
 
