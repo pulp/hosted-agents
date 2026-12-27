@@ -194,6 +194,11 @@ esac
 reader=""
 start_acp() {
   local fifo="${TMPDIR:-/tmp}/acp-out.$$"
+  # Keep the previous run's turn lines as turns.log.1 instead of truncating:
+  # the restart check compares broker and container end times across restarts,
+  # and the truncation erased exactly the session/close lines from the run
+  # that ended before anyone could read them. One generation back only.
+  [ -f "$TURN_LOG" ] && mv -f "$TURN_LOG" "$TURN_LOG.1"
   : > "$TURN_LOG"
   rm -f "$fifo"
   if mkfifo "$fifo"; then
