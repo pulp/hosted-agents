@@ -33,7 +33,7 @@ spec:
       terminationGracePeriodSeconds: 3600
       containers:
       - name: agent
-        image: ghcr.io/pulp/buzz-agent-pulpbot@sha256:6e2fcd1a459cc0c017d554e439a15da43ca459039ca4ebf5ac123ad68c60024d  # v0.1.29, registry digest
+        image: ghcr.io/pulp/buzz-agent-pulpbot@sha256:f6f33725c232c7c74d00bee3ce10c633983f1d0fa933353622a236199ad200ee  # v0.1.30, registry digest
         imagePullPolicy: IfNotPresent
         securityContext:
           allowPrivilegeEscalation: false
@@ -44,7 +44,7 @@ spec:
         - name: AGENT_SLUG
           value: pulpbot
         - name: AGENT_REVISION
-          value: v0.1.29
+          value: v0.1.30
         - name: AGENT_DEFINITION_REPO
           value: https://github.com/pulp/hosted-agents.git
         - name: AGENT_DEFINITION_REF
@@ -105,8 +105,13 @@ spec:
           value: 849e1ead3d5b32f9867673c57b4780cd4b5c9aa986496a712b5a79f3a1c3aa51
         - name: STAFF_CHANNEL
           value: ''
-        - name: PRESTOP
-          value: ''
+        # PRESTOP stays unset with the new agent-base below: its fast stop
+        # replaces the preStop drain, and the lifecycle hook below stays a
+        # no-op because its guard tests PRESTOP.
+        # Idle sessions end after 4 hours (14400 s) under the same fast
+        # stop, so a restart does not wait on a session idle for hours.
+        - name: BUZZ_ACP_IDLE_SESSION_TTL
+          value: '14400'
         lifecycle:
           preStop:
             exec:
@@ -136,7 +141,7 @@ spec:
       # container keeps its mounts for now; moving them out entirely is the
       # leak-proofing promise line's step, not this one.
       - name: broker
-        image: ghcr.io/pulp/buzz-agent-pulpbot@sha256:6e2fcd1a459cc0c017d554e439a15da43ca459039ca4ebf5ac123ad68c60024d  # v0.1.29, registry digest
+        image: ghcr.io/pulp/buzz-agent-pulpbot@sha256:f6f33725c232c7c74d00bee3ce10c633983f1d0fa933353622a236199ad200ee  # v0.1.30, registry digest
         imagePullPolicy: IfNotPresent
         command:
         - /usr/local/bin/broker-start
