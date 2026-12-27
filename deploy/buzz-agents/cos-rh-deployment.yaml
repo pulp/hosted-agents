@@ -111,7 +111,8 @@ spec:
         # already mounts at /run/secrets/agent, so no new volume is needed;
         # the session container never mounts that Secret. The wrapper
         # answers only two requests under app-interface/pulp/stage/agents/,
-        # never prints a value and refuses the auditor's Secret.
+        # never prints a value and refuses the auditor's Secret (its Vault
+        # name is auditor-rh; Vault names carry no agent- prefix).
         - name: VAULT_ADDR
           value: https://vault.devshift.net
         resources:

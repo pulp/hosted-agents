@@ -12,8 +12,13 @@
 #   - a value from stdin has one trailing newline stripped and an empty value
 #     is refused; --generate writes a value the wrapper made itself and the
 #     value is never printed
-#   - agent-auditor-rh, bad secret names, bad key names and a missing AppRole
-#     mount are all refused before any request is made
+#   - the Vault names carry no agent- prefix: auditor-rh is refused outright
+#     (the policy deny), an agent- prefixed name is refused with a note, and
+#     set needs --create to make a new secret, so a typo cannot
+#   - a write prints the new version and the not-live-yet reminder (the pods
+#     pin the version set in app-interface)
+#   - bad secret names, bad key names and a missing AppRole mount are all
+#     refused before any request is made
 #   - the Vault token from the login reaches every request as a header, and a
 #     refused login is a refusal, not a fallback
 #
@@ -110,7 +115,7 @@ class StubVault(BaseHTTPRequestHandler):
 class VaultAgentSecretsTest(unittest.TestCase):
     def setUp(self):
         StubVault.secrets = {
-            "agent-cos-rh": {"data": {"nsec": "nsec-value-1",
+            "cos-rh": {"data": {"nsec": "nsec-value-1",
                                       "auth-tag": '["auth","a","","sig"]'},
                              "version": 7},
         }
@@ -139,99 +144,127 @@ class VaultAgentSecretsTest(unittest.TestCase):
                               text=True, env=env or self.env, input=stdin)
 
     def test_list_prints_keys_and_version_never_values(self):
-        p = self.run_tool("list", "agent-cos-rh", stdin="")
+        p = self.run_tool("list", "cos-rh", stdin="")
         self.assertEqual(p.returncode, 0, p.stderr)
-        self.assertIn("agent-cos-rh version 7:", p.stdout)
+        self.assertIn("cos-rh version 7:", p.stdout)
         self.assertIn("nsec", p.stdout)
         self.assertIn("auth-tag", p.stdout)
         self.assertNotIn("nsec-value-1", p.stdout)
         self.assertNotIn("sig", p.stdout)
 
     def test_list_missing_secret_is_plainly_unknown(self):
-        p = self.run_tool("list", "agent-not-there", stdin="")
+        p = self.run_tool("list", "not-there", stdin="")
         self.assertEqual(p.returncode, 2, p.stdout)
         self.assertIn("does not exist or is not readable", p.stderr)
         self.assertIn("404", p.stderr)
 
     def test_set_merges_one_key_with_cas_and_keeps_the_rest(self):
-        p = self.run_tool("set", "agent-cos-rh", "usage-token",
+        p = self.run_tool("set", "cos-rh", "usage-token",
                           stdin="a-new-usage-token\n")
         self.assertEqual(p.returncode, 0, p.stderr)
         self.assertIn("version 7 -> 8", p.stdout)
         self.assertNotIn("a-new-usage-token", p.stdout)
-        stored = StubVault.secrets["agent-cos-rh"]
+        stored = StubVault.secrets["cos-rh"]
         self.assertEqual(stored["data"]["usage-token"], "a-new-usage-token")
         self.assertEqual(stored["data"]["nsec"], "nsec-value-1",
                          "the other keys must be written back unchanged")
         self.assertEqual(stored["version"], 8)
 
     def test_set_is_refused_when_the_version_moved_under_it(self):
-        StubVault.cas_bump["agent-cos-rh"] = 1  # a concurrent write after the read
-        p = self.run_tool("set", "agent-cos-rh", "usage-token", stdin="x")
+        StubVault.cas_bump["cos-rh"] = 1  # a concurrent write after the read
+        p = self.run_tool("set", "cos-rh", "usage-token", stdin="x")
         self.assertEqual(p.returncode, 2, p.stdout)
         self.assertIn("check-and-set mismatch", p.stderr)
-        self.assertEqual(StubVault.secrets["agent-cos-rh"]["version"], 7,
+        self.assertEqual(StubVault.secrets["cos-rh"]["version"], 7,
                          "nothing may be written")
-        self.assertEqual(StubVault.secrets["agent-cos-rh"]["data"].get("usage-token"),
+        self.assertEqual(StubVault.secrets["cos-rh"]["data"].get("usage-token"),
                          None)
 
-    def test_set_on_a_new_secret_starts_from_version_zero(self):
-        p = self.run_tool("set", "agent-new-bot", "pubkey", stdin="abc123")
+    def test_set_refuses_a_new_secret_without_create(self):
+        # staff 26757913, event 3c9bdd5c: a typo must not create a secret.
+        p = self.run_tool("set", "new-bot", "pubkey", stdin="abc123")
+        self.assertEqual(p.returncode, 2, p.stdout)
+        self.assertIn("pass --create", p.stderr)
+        self.assertNotIn("new-bot", StubVault.secrets,
+                         "nothing may be written for a secret that does not exist")
+        # With --create it starts from version 0 and says it created it.
+        p = self.run_tool("set", "new-bot", "pubkey", "--create", stdin="abc123")
         self.assertEqual(p.returncode, 0, p.stderr)
         self.assertIn("version 0 -> 1", p.stdout)
-        self.assertEqual(StubVault.secrets["agent-new-bot"]["data"],
-                         {"pubkey": "abc123"})
+        self.assertIn("created", p.stdout)
+        self.assertEqual(StubVault.secrets["new-bot"]["data"], {"pubkey": "abc123"})
+
+    def test_every_write_prints_the_not_live_reminder(self):
+        p = self.run_tool("set", "cos-rh", "usage-token", stdin="tok")
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertIn("version 7 -> 8", p.stdout)
+        self.assertIn("not live yet", p.stdout)
+        self.assertIn("version bump MR", p.stdout)
 
     def test_set_refuses_an_empty_value(self):
-        p = self.run_tool("set", "agent-cos-rh", "usage-token", stdin="")
+        p = self.run_tool("set", "cos-rh", "usage-token", stdin="")
         self.assertEqual(p.returncode, 2, p.stdout)
         self.assertIn("empty value", p.stderr)
-        self.assertEqual(StubVault.secrets["agent-cos-rh"]["version"], 7)
+        self.assertEqual(StubVault.secrets["cos-rh"]["version"], 7)
 
     def test_generate_writes_a_value_the_wrapper_made_and_never_prints_it(self):
-        p = self.run_tool("set", "agent-cos-rh", "fresh-token", "--generate",
+        p = self.run_tool("set", "cos-rh", "fresh-token", "--generate",
                           stdin="")
         self.assertEqual(p.returncode, 0, p.stderr)
-        stored = StubVault.secrets["agent-cos-rh"]["data"]["fresh-token"]
+        stored = StubVault.secrets["cos-rh"]["data"]["fresh-token"]
         self.assertGreaterEqual(len(stored), 40)
         self.assertNotIn(stored, p.stdout)
-        p2 = self.run_tool("set", "agent-cos-rh", "fresh-token", "--generate",
+        p2 = self.run_tool("set", "cos-rh", "fresh-token", "--generate",
                            stdin="")
         self.assertEqual(p2.returncode, 0, p2.stderr)
-        self.assertNotEqual(stored, StubVault.secrets["agent-cos-rh"]["data"]["fresh-token"],
+        self.assertNotEqual(stored, StubVault.secrets["cos-rh"]["data"]["fresh-token"],
                              "--generate must make a fresh value each time")
 
     def test_auditor_rh_is_refused_for_both_commands(self):
-        for argv in (["list", "agent-auditor-rh"],
-                     ["set", "agent-auditor-rh", "nsec"]):
+        # staff 26757913, event 3c9bdd5c: the Vault names carry no agent-
+        # prefix, so the refusal matches the real Vault secret.
+        for argv in (["list", "auditor-rh"],
+                     ["set", "auditor-rh", "nsec"]):
             p = self.run_tool(*argv, stdin="x")
             self.assertEqual(p.returncode, 2, f"{argv}: must refuse")
-            self.assertIn("agent-auditor-rh is refused", p.stderr)
+            self.assertIn("auditor-rh is refused", p.stderr)
             self.assertIn("!224629", p.stderr)
+
+    def test_agent_prefix_is_refused_with_the_real_name_named(self):
+        for argv in (["list", "agent-cos-rh"],
+                     ["set", "agent-auditor-rh", "nsec"],
+                     ["set", "agent-cos-rh", "nsec"]):
+            p = self.run_tool(*argv, stdin="x")
+            self.assertEqual(p.returncode, 2, f"{argv}: must refuse")
+            self.assertIn("no agent- prefix", p.stderr)
+            # "set agent-auditor-rh" names the auditor, but as a prefix
+            # refusal, not the policy denial.
+            self.assertNotIn("!224629", p.stderr, f"{argv}: the prefix refusal comes first")
 
     def test_bad_names_and_keys_never_reach_the_server(self):
         StubVault.login_ok = False  # any request needing a login must fail
-        for argv in (["list", "../agents/agent-auditor-rh"],
+        for argv in (["list", "../agents/auditor-rh"],
                      ["list", ".."],
-                     ["set", "agent-cos-rh", "bad key"],
-                     ["set", "agent-cos-rh", "-leading-dash"],
-                     ["set", "agent-cos-rh", ".dot"],
+                     ["set", "cos-rh", "bad key"],
+                     ["set", "cos-rh", "-leading-dash"],
+                     ["set", "cos-rh", ".dot"],
+                     ["set", "cos-rh", "k", "--bogus"],
                      ["list", ""],
                      ["nonsense"],
-                     ["set", "agent-cos-rh", "k", "--generate", "extra"]):
+                     ["set", "cos-rh", "k", "--generate", "extra"]):
             p = self.run_tool(*argv, stdin="x")
             self.assertEqual(p.returncode, 2, f"{argv}: must refuse")
             self.assertNotIn("login", p.stderr, f"{argv}: refused before login")
 
     def test_missing_approle_files_are_a_refusal(self):
         env = dict(self.env, VAULT_ROLE_ID_FILE=os.path.join(self.tmp.name, "nope"))
-        p = self.run_tool("list", "agent-cos-rh", stdin="", env=env)
+        p = self.run_tool("list", "cos-rh", stdin="", env=env)
         self.assertEqual(p.returncode, 2, p.stdout)
         self.assertIn("no AppRole credentials mounted", p.stderr)
 
     def test_refused_login_is_a_refusal(self):
         StubVault.login_ok = False
-        p = self.run_tool("list", "agent-cos-rh", stdin="")
+        p = self.run_tool("list", "cos-rh", stdin="")
         self.assertEqual(p.returncode, 2, p.stdout)
         self.assertIn("AppRole login refused (HTTP 400)", p.stderr)
 
@@ -240,7 +273,7 @@ class VaultAgentSecretsTest(unittest.TestCase):
         # wrapper that skipped the login or mangled the header fails here.
         StubVault.login_ok = True
         env = dict(self.env, VAULT_ADDR=self.addr)
-        p = self.run_tool("list", "agent-cos-rh", stdin="", env=env)
+        p = self.run_tool("list", "cos-rh", stdin="", env=env)
         self.assertEqual(p.returncode, 0, p.stderr)
 
     def test_session_path_forwards_before_touching_secrets(self):
@@ -261,12 +294,12 @@ class VaultAgentSecretsTest(unittest.TestCase):
             os.chmod(stub, 0o755)
             out = os.path.join(d, "argv.log")
             env = dict(os.environ, PATH=d + ":" + os.environ["PATH"], OUT=out)
-            p = subprocess.run([sys.executable, TOOL, "list", "agent-cos-rh"],
+            p = subprocess.run([sys.executable, TOOL, "list", "cos-rh"],
                                capture_output=True, text=True, env=env, input="")
             self.assertEqual(p.returncode, 0, p.stderr)
             self.assertIn("forwarded", p.stdout)
             self.assertEqual(open(out).read().splitlines(),
-                             ["vault-agent-secrets", "list", "agent-cos-rh"])
+                             ["vault-agent-secrets", "list", "cos-rh"])
 
 
 if __name__ == "__main__":

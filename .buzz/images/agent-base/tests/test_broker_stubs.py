@@ -189,12 +189,14 @@ class ForwardingTest(unittest.TestCase):
         self.assertIn("github-api", src, path)
 
     def test_cos_rh_vault_agent_secrets(self):
-        # staff 26757913 (Brian's Claude, event 2ad6b3ab, 2026-12-27): the
-        # AppRole wrapper for the agent Secrets in Vault. Python, so the
-        # forward is execvp, and no secret path may be read before it. The
-        # auditor's Secret is refused by the wrapper itself, on top of the
-        # AppRole policy's deny (MR !224629), and every write is pinned to
-        # the version it read with a check-and-set option.
+        # staff 26757913 (Brian's Claude, events 2ad6b3ab and 3c9bdd5c,
+        # 2026-12-27): the AppRole wrapper for the agent Secrets in Vault.
+        # Python, so the forward is execvp, and no secret path may be read
+        # before it. The auditor's Secret is refused by the wrapper itself
+        # under its Vault name auditor-rh (Vault names carry no agent-
+        # prefix, so an agent- name is refused too), creating a secret needs
+        # an explicit --create, and every write is pinned to the version it
+        # read with a check-and-set option and says it is not live yet.
         src, path = wrapper("buzz-agent-cos-rh", "vault-agent-secrets")
         self.assertIn("BROKER_MODE", src, path)
         guard = src.index("BROKER_MODE")
@@ -203,8 +205,11 @@ class ForwardingTest(unittest.TestCase):
         secret = src.find("/run/secrets")
         if secret != -1:
             self.assertLess(fwd, secret, f"{path}: touches a secret path before forwarding")
-        self.assertIn("agent-auditor-rh", src, path)
+        self.assertIn('"auditor-rh"', src, path)
+        self.assertIn('"agent-"', src, path)
+        self.assertIn('"--create"', src, path)
         self.assertIn('"cas"', src, path)
+        self.assertIn("not live yet", src, path)
 
     def test_gh_stubs(self):
         for image in ("buzz-agent-pulpbot", "buzz-agent-experiments-rh", "buzz-agent-alcove-dev"):
