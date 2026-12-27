@@ -46,7 +46,7 @@ spec:
       # container keeps its mounts for now; moving them out entirely is the
       # leak-proofing promise line's step, not this one.
       - name: broker
-        image: ghcr.io/pulp/buzz-agent-pulpbot@sha256:f6f33725c232c7c74d00bee3ce10c633983f1d0fa933353622a236199ad200ee  # v0.1.30, registry digest
+        image: ghcr.io/pulp/buzz-agent-pulpbot@sha256:e5225957c166ff8ed1a2786e67609ea9403e203b998d9a63949345a5cc781e73  # v0.1.31, registry digest
         imagePullPolicy: IfNotPresent
         command:
         - /usr/local/bin/broker-start
@@ -155,7 +155,7 @@ spec:
 
       containers:
       - name: agent
-        image: ghcr.io/pulp/buzz-agent-pulpbot@sha256:f6f33725c232c7c74d00bee3ce10c633983f1d0fa933353622a236199ad200ee  # v0.1.30, registry digest
+        image: ghcr.io/pulp/buzz-agent-pulpbot@sha256:e5225957c166ff8ed1a2786e67609ea9403e203b998d9a63949345a5cc781e73  # v0.1.31, registry digest
         imagePullPolicy: IfNotPresent
         securityContext:
           allowPrivilegeEscalation: false
@@ -166,7 +166,7 @@ spec:
         - name: AGENT_SLUG
           value: pulpbot
         - name: AGENT_REVISION
-          value: v0.1.30
+          value: v0.1.31
         - name: AGENT_DEFINITION_REPO
           value: https://github.com/pulp/hosted-agents.git
         - name: AGENT_DEFINITION_REF
