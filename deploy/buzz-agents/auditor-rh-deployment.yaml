@@ -150,7 +150,7 @@ spec:
         - name: AGENT_SLUG
           value: auditor-rh
         - name: AGENT_REVISION
-          value: v0.2.13
+          value: v0.2.14
         - name: AGENT_DEFINITION_REPO
           value: https://github.com/pulp/hosted-agents.git
         - name: AGENT_DEFINITION_REF
