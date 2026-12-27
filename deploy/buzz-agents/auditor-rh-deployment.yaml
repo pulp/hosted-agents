@@ -48,7 +48,7 @@ spec:
       # transcripts: transcripts-get forwards every call here and gets connection
       # refused (the 12-22/12-23 audits' fault, Brian's Claude staff f9be6cbf).
       - name: broker
-        image: ghcr.io/pulp/buzz-agent-auditor-rh@sha256:1d9ca060ff6f5c6ce795657d8510393034a2d02ba51337ef9f9cf64e538b14c2  # v0.2.12 (build 52055673262, v0.2.11 plus #227 cache keeps only complete answers, pauses on 429 and Retry-After, and #229 approval-check closes the direct yes, requires bot merges), registry digest
+        image: ghcr.io/pulp/buzz-agent-auditor-rh@sha256:62ae169c05baf66c3ea172bb44d4ff2100e0aaefd9f1492830eff126d3b778ed  # v0.2.13 (build 52086580423, v0.2.12 rebuilt on agent-base v0.3.9 with the fast stop and idle session close), registry digest
         imagePullPolicy: IfNotPresent
         command:
         - /usr/local/bin/broker-start
@@ -139,7 +139,7 @@ spec:
       - name: agent
         # v0.2.0 is the GitHub move (approval-check over pulp/pulp-service); built from
         # tag buzz-agent-auditor-rh-v0.2.0, pinned by registry digest.
-        image: ghcr.io/pulp/buzz-agent-auditor-rh@sha256:1d9ca060ff6f5c6ce795657d8510393034a2d02ba51337ef9f9cf64e538b14c2  # v0.2.12 (build 52055673262, v0.2.11 plus #227 cache keeps only complete answers, pauses on 429 and Retry-After, and #229 approval-check closes the direct yes, requires bot merges), registry digest
+        image: ghcr.io/pulp/buzz-agent-auditor-rh@sha256:62ae169c05baf66c3ea172bb44d4ff2100e0aaefd9f1492830eff126d3b778ed  # v0.2.13 (build 52086580423, v0.2.12 rebuilt on agent-base v0.3.9 with the fast stop and idle session close), registry digest
         imagePullPolicy: IfNotPresent
         securityContext:
           allowPrivilegeEscalation: false
@@ -150,7 +150,7 @@ spec:
         - name: AGENT_SLUG
           value: auditor-rh
         - name: AGENT_REVISION
-          value: v0.2.12
+          value: v0.2.13
         - name: AGENT_DEFINITION_REPO
           value: https://github.com/pulp/hosted-agents.git
         - name: AGENT_DEFINITION_REF
@@ -214,8 +214,13 @@ spec:
               key: nsec
         - name: AGENT_PUBKEY
           value: e6ad8099f7affaa771f33257067baf8a354706519f166947547f782ae290e74b
-        - name: PRESTOP
-          value: '1'
+        # PRESTOP stays unset with the new agent-base below: its fast stop
+        # replaces the preStop drain, and the lifecycle hook below stays a
+        # no-op because its guard tests PRESTOP.
+        # Idle sessions end after 4 hours (14400 s) under the same fast
+        # stop, so a restart does not wait on a session idle for hours.
+        - name: BUZZ_ACP_IDLE_SESSION_TTL
+          value: '14400'
         lifecycle:
           preStop:
             exec:
