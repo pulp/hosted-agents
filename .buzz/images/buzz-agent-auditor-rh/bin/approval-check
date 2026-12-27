@@ -16,6 +16,22 @@ For each commit in the range (merges skipped):
              With GM_KEY unset (an instance with no GM, such as RH since the
              parity plan), no direct yes counts: the id must pass as a review
              line below.
+          6. and the commit is older than DIRECT_YES_CLOSED (2026-12-27
+             03:59:33Z, the merge of #225). From that moment a direct yes
+             counts for nothing, whatever GM_KEY says: only a review line for
+             the pull request and its head does, and the landing itself must
+             hold up (see THE CLOSE below). Older commits are judged as
+             before, so the history does not turn red.
+
+THE CLOSE (Brian's Claude, RH #staff e5095b63, 2026-12-27): since 2026-12-17
+only review lines approve, but GM_KEY kept the direct yes path alive, and the
+check never read what the cited message said, so any message of an approver in
+a GM thread passed a merge. A commit at or after DIRECT_YES_CLOSED that is not
+a merge GitHub itself made (merge-bot-rh's squash merges and admin squash
+merges alike: web-flow committer, verified signature) is BAD, except a pull
+request touching only docs/experiments/ merged by its author, which Brian
+allowed. The auto line path proves its own merge (web-flow, verified, bound
+pull request) and needs no extra check.
   OK      also: a squash merge of PR #N whose body
           names, on an "Approved by", "Reviews:" or "Review-events:" line, a
           64 hex event id that
@@ -112,7 +128,10 @@ Usage: approval-check <base> <head>      commits in base..head
 Configuration, all from the environment:
   APPROVER_KEYS      comma separated hex pubkeys whose yes counts
   GM_KEY             hex pubkey of this instance's GM; optional: unset means
-                     no direct "Approved by" yes counts (only review lines)
+                     no direct "Approved by" yes counts (only review lines).
+                     It judges only commits older than DIRECT_YES_CLOSED;
+                     from that moment (2026-12-27 03:59:33Z) a direct yes
+                     counts for nothing on any instance.
   REVIEW_REPO        owner/name in the review line (default pulp/hosted-agents)
   APPROVAL_CHANNELS  comma separated channel UUIDs to look the yes up in
   MODE               warn (default) or block
@@ -261,6 +280,12 @@ PR_SUBJECT = re.compile(r"\(#(\d+)\)\s*$")
 TRAILER = ("approved by", "reviews:", "review-events:")
 MAX_REVIEW_AGE = 7 * 86400  # fixed, not an environment knob: a review line older than this is stale
 DIGEST_LINE = re.compile(r"^\s*(-\s*)?(image|newDigest|digest):\s*\S*sha256:[0-9a-f]{64}\s*$")
+# The direct yes closed (Brian's Claude, RH #staff e5095b63, 2026-12-27). The second is the
+# merge of #225 (03:59:33Z), the last landing on a direct yes, so it is itself judged by the
+# new rule; the docs/experiments allowance is Brian's (a pull request touching only
+# docs/experiments/ may be merged by its author).
+DIRECT_YES_CLOSED = 1798343973  # 2026-12-27T03:59:33Z
+DOCS_EXPERIMENTS = "docs/experiments/"
 
 
 def die(msg):
@@ -1056,6 +1081,46 @@ def check_auto_none(sha):
     return None
 
 
+def docs_author_merge(sha):
+    """(None, None) when sha is a pull request touching only docs/experiments/ merged by its own
+    author (Brian's allowance, 2026-12-27), ("bad", why) when it is not one, ("unknown", why) when
+    a GitHub read failed. The local check runs first, so a commit that is not docs/experiments
+    only spends no API call."""
+    files = [f for f in git("diff-tree", "--no-commit-id", "--name-only", "-r", sha).splitlines() if f]
+    if not files or not all(f.startswith(DOCS_EXPERIMENTS) for f in files):
+        return "bad", "not a pull request touching only docs/experiments/"
+    author, committer, verified, why = commit_meta(sha)
+    if author is None:
+        return "unknown", f"commit not readable on GitHub ({why})"
+    pr, login, why_pr = bound_author(sha, None, None)
+    if login is None:
+        return ("unknown" if why_pr.startswith("GitHub API:") else "bad"), \
+            f"the pull request is not bound ({why_pr})"
+    if login.lower() != author.lower():
+        return "bad", f"merged by {author}, but the pull request's author is {login}"
+    return None, None
+
+
+def landing_after_close(sha):
+    """(None, None) when the landing of sha, a commit at or after DIRECT_YES_CLOSED, holds up:
+    a merge GitHub itself made (web-flow committer, verified signature: merge-bot-rh's squash
+    merges and admin squash merges alike), or the docs/experiments allowance above. Else
+    (("bad"|"unknown"), why). The auto line path proves its own merge and never calls this."""
+    author, committer, verified, why = commit_meta(sha)
+    if author is None:
+        return "unknown", f"commit not readable on GitHub ({why})"
+    if committer == "web-flow" and verified:
+        return None, None
+    kind, why = docs_author_merge(sha)
+    if kind is None:
+        return None, None
+    if kind == "bad" and why.startswith("not a pull request touching only"):
+        return "bad", (f"committer {committer or '?'} is not web-flow"
+                       + ("" if verified else " and the signature is not verified")
+                       + ", so not a merge by merge-bot-rh")
+    return kind, why
+
+
 def self_review(sha, subject, event_id):
     """The SELF-REVIEW line when event_id, the approval commit sha lands on, is a self review, else None.
     The record is dropped only when GitHub binds the commit to a PR whose author is someone else."""
@@ -1102,6 +1167,7 @@ def check_commit(sha):
         return "EXEMPT", why, subject
     body = git("show", "-s", "--format=%B", sha)
     commit_time = int(git("show", "-s", "--format=%ct", sha).strip())
+    after_close = commit_time >= DIRECT_YES_CLOSED
     auto_line = any(AUTO_NONE.fullmatch(l.strip()) for l in body.splitlines())
     lines = [l for l in body.splitlines() if "approved by" in l.lower()]
     ids = sorted({i for l in lines for i in HEX64.findall(l.lower())})
@@ -1115,16 +1181,35 @@ def check_commit(sha):
                 return "OK", "auto (merge-bot-rh, change type auto for the role)", subject
             kind, why = res
             return "UNKNOWN" if kind == "unknown" else "BAD", f"auto line not accepted: {why}", subject
+        if after_close:
+            # the docs/experiments allowance: a pull request touching only docs/experiments/
+            # merged by its author needs no review line (Brian, 2026-12-27)
+            kind, why = docs_author_merge(sha)
+            if kind is None:
+                LANDED[sha] = ""
+                return "OK", "docs/experiments only, merged by its author (Brian's allowance)", subject
+            if kind == "unknown":
+                return "UNKNOWN", why, subject
+            if not why.startswith("not a pull request touching only"):
+                # docs/experiments only, but the allowance did not hold (merged by someone
+                # else, say): the allowance was the only way this commit could land
+                return "BAD", why, subject
         if any(SHORT.search(l.lower()) for l in lines):
             return "MISSING", "only short event ids; write the full 64 hex id", subject
         return "MISSING", "no 'Approved by ... <event id>' line and no review line", subject
     reasons = []
-    for i in ids:
-        why = check_yes(i, commit_time)
-        if why is None:
-            LANDED[sha] = i
-            return "OK", f"yes {i[:8]}", subject
-        reasons.append(f"{i[:8]}: {why}")
+    if after_close:
+        # a direct yes counts for nothing since the close: every id named on an
+        # "Approved by" line is judged as a review line only, below
+        reasons = [f"{i[:8]}: a direct yes counts for nothing since 2026-12-27T03:59:33Z"
+                   " (only a review line for this pull request and its head does)" for i in ids]
+    else:
+        for i in ids:
+            why = check_yes(i, commit_time)
+            if why is None:
+                LANDED[sha] = i
+                return "OK", f"yes {i[:8]}", subject
+            reasons.append(f"{i[:8]}: {why}")
     # Review lines: judged per change type from the merge-bot config when the commit's parent
     # carries it, so the type of the change decides who may sign it; the baked approver list
     # otherwise, as before.
@@ -1132,6 +1217,10 @@ def check_commit(sha):
     status, why, landed = typed
     if status is not None:
         if status == "OK":
+            if after_close:
+                kind, lwhy = landing_after_close(sha)
+                if kind:
+                    return ("UNKNOWN" if kind == "unknown" else "BAD"), lwhy, subject
             LANDED[sha] = landed
             return "OK", why, subject
         if status == "UNKNOWN":
@@ -1142,6 +1231,10 @@ def check_commit(sha):
         for i in review_ids:
             why = check_review_line(i, sha, named.group(1) if named else None, commit_time)
             if why is None:
+                if after_close:
+                    kind, lwhy = landing_after_close(sha)
+                    if kind:
+                        return ("UNKNOWN" if kind == "unknown" else "BAD"), lwhy, subject
                 LANDED[sha] = i
                 return "OK", f"review {i[:8]}", subject
             reasons.append(f"review {i[:8]}: {why}")
