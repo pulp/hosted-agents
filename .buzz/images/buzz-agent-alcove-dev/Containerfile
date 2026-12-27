@@ -41,8 +41,8 @@ USER root
 #           release binary runs on musl, checksum verified.
 # No aws, uv or mcp-atlassian: alcove-dev holds no AWS or Jira access
 # (charter), so the clients for them are not installed at all.
-ARG GLAB_VERSION=1.58.0-r5
-ARG GH_VERSION=2.72.0-r6
+ARG GLAB_VERSION=1.100.0-r2
+ARG GH_VERSION=2.97.0-r2
 ARG OC_VERSION=4.16.20
 ARG OC_SHA256=7762c0ad23897772887f0d74e7593005565738fa660765a7e8110974fa4a12d8
 ARG ALCOVE_VERSION=v0.63.1
