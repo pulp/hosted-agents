@@ -295,6 +295,72 @@ class ExecTest(unittest.TestCase):
         proc.wait(timeout=10)
         self.assertEqual(proc.returncode, 0, proc.stderr.read())
 
+    def test_client_stdio_prints_stderr_after_stderr_eof_frame(self):
+        # broker-server sends the watchdog's kill reason after the stderr EOF
+        # frame (the process exit races the pump threads, so that order is the
+        # safe one to guarantee): the client must still print it. Its socket
+        # loop only stops at the exit frame, and a zero length stderr frame
+        # writes nothing and keeps reading, so a channel 2 payload between the
+        # stderr EOF frame and the exit frame is printed, not dropped. Here a
+        # hand-rolled /spawn endpoint and relay socket feed the client exactly
+        # that frame order.
+        http_listener = socket.socket()
+        http_listener.bind(("127.0.0.1", 0))
+        http_listener.listen(1)
+        relay_listener = socket.socket()
+        relay_listener.bind(("127.0.0.1", 0))
+        relay_listener.listen(1)
+        relay_port = relay_listener.getsockname()[1]
+        try:
+            # Serve the one /spawn POST the client makes, in a thread: the
+            # accept must not block the main thread before the client runs.
+            def serve_spawn():
+                conn, _ = http_listener.accept()
+                req = b""
+                while b"\r\n\r\n" not in req:
+                    req += conn.recv(65536)
+                head, _, body = req.partition(b"\r\n\r\n")
+                length = int(
+                    [l for l in head.split(b"\r\n") if l.lower().startswith(b"content-length")][0]
+                    .split(b":")[1])
+                while len(body) < length:
+                    body += conn.recv(65536)
+                resp = json.dumps({"port": relay_port}).encode()
+                conn.sendall(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n"
+                             b"Content-Length: " + str(len(resp)).encode() +
+                             b"\r\nConnection: close\r\n\r\n" + resp)
+                conn.close()
+
+            threading.Thread(target=serve_spawn, daemon=True).start()
+            proc = subprocess.Popen(
+                [sys.executable, os.path.join(BASE, "broker-client"),
+                 "--stdio", "cat"],
+                stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                env=dict(os.environ, BROKER_PORT=str(http_listener.getsockname()[1]),
+                         BROKER_STDIN_TIMEOUT="1"))
+            proc.stdin.close()  # no stdin to forward; EOF is sent at once
+            # accept() blocks until the client has answered /spawn and
+            # connected, so the frames below cannot race its startup.
+            relay_conn, _ = relay_listener.accept()
+
+            def send(ch, payload):
+                relay_conn.sendall(bytes([ch]) + len(payload).to_bytes(4, "big") + payload)
+
+            send(2, b"before the eof frame\n")
+            send(2, b"")  # the stderr EOF frame
+            send(2, b"after the eof frame: the kill reason\n")
+            send(3, (0).to_bytes(4, "big"))
+            relay_conn.close()
+            proc.wait(timeout=30)
+            out, err = proc.stdout.read(), proc.stderr.read()
+        finally:
+            http_listener.close()
+            relay_listener.close()
+        self.assertEqual(proc.returncode, 0, err)
+        self.assertEqual(err,
+                         b"before the eof frame\nafter the eof frame: the kill reason\n")
+
 
 class SpawnTest(unittest.TestCase):
     def setUp(self):
@@ -598,6 +664,7 @@ class MemoryWatchdogTest(unittest.TestCase):
         server_mod.MEMORY_STAT = self.stat_path
         server_mod.MEMORY_MAX = self.max_path
         server_mod._warned.clear()
+        server_mod._cooldown.update(pgid=None, deadline=0.0)
         self.set_memory(0, 1000)
 
     def tearDown(self):
@@ -607,6 +674,7 @@ class MemoryWatchdogTest(unittest.TestCase):
         server_mod.MEMORY_STAT = os.path.join(server_mod.CGROUP_DIR, "memory.stat")
         server_mod.MEMORY_MAX = os.path.join(server_mod.CGROUP_DIR, "memory.max")
         server_mod._warned.clear()
+        server_mod._cooldown.update(pgid=None, deadline=0.0)
 
     def set_memory(self, anon, limit):
         """Point the fake cgroup files at a container using anon of limit."""
@@ -644,9 +712,12 @@ class MemoryWatchdogTest(unittest.TestCase):
         while not any(k.startswith("killed-") for k in server_mod._warned):
             self.assertLess(time.time(), deadline, "the watchdog never killed the hog")
             time.sleep(0.02)
-        # The kill brings the container back under the line (the fake cgroup
-        # does not move on its own, so drop the reading before the next tick
-        # kills the small call too).
+        # The fake cgroup does not move on its own, and in the real container
+        # the kernel needs time to free the memory after SIGKILL: leave the
+        # reading over the line for 1 s after the kill. The cooldown must keep
+        # the watchdog from killing the small call while the reading is still
+        # high, without anyone dropping it by hand.
+        time.sleep(1.0)
         self.set_memory(100, 1000)
         hog.join(timeout=60)
         small.join(timeout=60)
@@ -659,6 +730,65 @@ class MemoryWatchdogTest(unittest.TestCase):
         self.assertIn("stopped for using too much memory", err)
         self.assertIn("shorter time range", err)
         self.assertIn("--max-items", err)
+        self.assertTrue(any(k.startswith("killed-") for k in server_mod._warned),
+                        "the watchdog must log the kill it made")
+
+    def test_reading_still_high_after_kill_does_not_kill_the_next_child(self):
+        # The cooldown's core case: after a kill the reading stays over the
+        # line (the kernel has not freed the memory yet, here held up on
+        # purpose) while another child keeps running. That child must survive
+        # the whole grace window; once the reading finally drops, it finishes
+        # with its own exit code.
+        self.set_memory(100, 1000)
+        results = {}
+
+        def run(name, tool, argv):
+            results[name] = self.call(tool, argv)
+
+        hog = threading.Thread(target=run, args=("hog", "python3", ["-c", self.HOG]))
+        small = threading.Thread(target=run, args=("small", "sleep", ["4"]))
+        hog.start()
+        small.start()
+        time.sleep(1.0)
+        self.set_memory(900, 1000)
+        deadline = time.time() + 15
+        while not any(k.startswith("killed-") for k in server_mod._warned):
+            self.assertLess(time.time(), deadline, "the watchdog never killed the hog")
+            time.sleep(0.02)
+        # Keep the reading high past the small call's natural end: the grace
+        # window (3 s from the kill) must cover it.
+        self.set_memory(900, 1000)
+        hog.join(timeout=60)
+        small.join(timeout=60)
+        self.assertEqual(results["small"]["exit"], 0,
+                         "the cooldown must protect a child while the kernel "
+                         "is still freeing the killed one's memory")
+        self.assertEqual(results["hog"]["exit"], 75)
+
+    def test_garbage_cgroup_value_then_valid_still_kills(self):
+        # A memory.max that reads as garbage (half written, torn read) raises
+        # ValueError, not OSError. One odd read must not end the guard: it is
+        # logged once and the watchdog keeps checking, so a valid value on a
+        # later tick still kills the hog.
+        self.set_memory(900, 1000)
+        with open(self.max_path, "w") as f:
+            f.write("garbage\n")
+        results = {}
+
+        def run():
+            results["hog"] = self.call("python3", ["-c", self.HOG])
+
+        hog = threading.Thread(target=run)
+        hog.start()
+        time.sleep(1.0)  # a few ticks fail on the garbage value
+        with open(self.max_path, "w") as f:
+            f.write("1000\n")
+        hog.join(timeout=60)
+        self.assertFalse(hog.is_alive(), "the hog call never returned")
+        self.assertEqual(results["hog"]["exit"], 75,
+                         "after the bad reads a valid reading must still kill")
+        self.assertEqual(server_mod._warned.get("watchdog-error-ValueError", 0), 1,
+                         "the bad read must be logged exactly once per kind")
         self.assertTrue(any(k.startswith("killed-") for k in server_mod._warned),
                         "the watchdog must log the kill it made")
 

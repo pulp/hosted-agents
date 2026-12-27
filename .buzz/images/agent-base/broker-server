@@ -47,8 +47,11 @@ a watchdog thread reads the container's cgroup v2 memory (anon from
 memory.stat against memory.max, so page cache doesn't count) about five times
 a second, and over 75% of the limit kills the process group of the child
 using the most memory: that call exits 75 and its stderr says why, the broker
-and the other calls go on. If the cgroup files can't be read the watchdog
-logs that once and stays idle for that tick.
+and the other calls go on. After a kill no other child is considered until the
+killed group is gone and the reading has had up to a few seconds to fall below
+the line, so an innocent call checked while the kernel is still freeing the
+memory is not killed too. If a check fails (cgroup files unreadable, or any
+other error) the watchdog logs that once and tries again on the next tick.
 
 Nothing here ever echoes a credential: the wrappers do the talking, and their
 output is whatever they choose to print.
@@ -98,6 +101,13 @@ MEMORY_STAT = os.path.join(CGROUP_DIR, "memory.stat")
 MEMORY_MAX = os.path.join(CGROUP_DIR, "memory.max")
 MEM_CHECK_INTERVAL = float(os.environ.get("BROKER_MEM_CHECK_INTERVAL", "0.2"))
 MEM_KILL_FRACTION = float(os.environ.get("BROKER_MEM_KILL_FRACTION", "0.75"))
+# After a kill the kernel needs time to free the memory (SIGKILL delivery,
+# teardown, page reclaim), and the cgroup reading can still be over the line
+# on the very next tick. While the cooldown holds, no other child is killed:
+# first wait for the killed group to disappear from /proc, then give the
+# reading up to MEM_KILL_GRACE seconds to fall below the line. Only a reading
+# still over the line after the grace expires may kill the next child.
+MEM_KILL_GRACE = float(os.environ.get("BROKER_MEM_KILL_GRACE", "3"))
 # Exit code for a call the watchdog stopped, and the message that goes with
 # it: the caller must read less, not retry the same thing.
 MEM_KILL_EXIT = 75
@@ -112,6 +122,10 @@ _children = {}
 _children_lock = threading.Lock()
 _watchdog_started = False
 _warned = {}
+# Cooldown after a kill (see MEM_KILL_GRACE): the pgid of the group just
+# killed, and the deadline that starts once that group is gone. Reset by the
+# watchdog itself; tests reset it too.
+_cooldown = {"pgid": None, "deadline": 0.0}
 
 
 def _warn_once(key, msg):
@@ -141,9 +155,13 @@ def _read_cgroup_memory():
     return None
 
 
-def _group_anon(pgid):
-    """Total anonymous memory of every process in one child's group."""
-    total = 0
+def _group_pids(pgid):
+    """Live (non-zombie) pids in one child's group.
+
+    Zombies hold no memory but keep their pgrp in /proc until reaped, so they
+    do not count: the cooldown's "group is gone" means live members are gone.
+    """
+    pids = []
     for entry in os.listdir("/proc"):
         if not entry.isdigit():
             continue
@@ -152,18 +170,28 @@ def _group_anon(pgid):
                 stat = f.read()
             # state(0) ppid(1) pgrp(2) after the comm field, whose content can
             # itself contain spaces and parens, so parse from its last ')'.
-            pgrp = int(stat[stat.rindex(")") + 2:].split()[2])
-        except (OSError, ValueError):
+            fields = stat[stat.rindex(")") + 2:].split()
+            if fields[0] == "Z":
+                continue
+            if int(fields[2]) == pgid:
+                pids.append(int(entry))
+        except (OSError, ValueError, IndexError):
             continue
-        if pgrp != pgid:
-            continue
+    return pids
+
+
+def _group_anon(pgid):
+    """Total anonymous memory in bytes of every process in one child's group."""
+    total = 0
+    for pid in _group_pids(pgid):
         try:
-            with open(f"/proc/{entry}/smaps_rollup") as f:
+            with open(f"/proc/{pid}/smaps_rollup") as f:
                 for line in f:
                     if line.startswith("Anonymous:"):
-                        total += int(line.split()[1])
+                        # smaps_rollup reports in kB
+                        total += int(line.split()[1]) * 1024
                         break
-        except OSError:
+        except (OSError, ValueError):
             continue
     return total
 
@@ -171,48 +199,79 @@ def _group_anon(pgid):
 def _memory_watchdog():
     """Kill the biggest child when the container runs over its memory limit."""
     readable_last = None  # None until the first read, for the log-once rule
+    error_last = None  # exception kind of the last failing tick, same rule
     while True:
         time.sleep(MEM_CHECK_INTERVAL)
         with _children_lock:
             kids = dict(_children)
         if not kids:
             continue
+        # One bad read (a half written memory.max, a torn stat line) must not
+        # end the guard for good: the whole tick is one unit, an exception is
+        # logged once per kind and the next tick starts fresh.
         try:
-            reading = _read_cgroup_memory()
-        except OSError as e:
-            # Log one line at the start of an unreadable stretch, then stay
-            # silent: the check is idle until the files read again.
-            if readable_last is not False:
-                _warn_once("cgroup-unreadable",
-                           f"broker-server: cannot read cgroup memory files ({e}); "
-                           "memory watchdog idle until they are readable\n")
-            readable_last = False
-            continue
-        readable_last = True
-        if reading is None:
-            continue
-        anon, limit = reading
-        if anon <= limit * MEM_KILL_FRACTION:
-            continue
-        # Over the line: the biggest child goes, the rest keep running.
-        best_pgid, best_anon = None, -1
-        for pgid in kids:
-            a = _group_anon(pgid)
-            if a > best_anon:
-                best_pgid, best_anon = pgid, a
-        if best_pgid is None:
-            continue
-        entry = kids[best_pgid]
-        if entry["proc"].poll() is not None:
-            continue
-        try:
-            os.killpg(best_pgid, signal.SIGKILL)
-        except (ProcessLookupError, PermissionError):
-            continue
-        entry["killed"].set()
-        _warn_once(f"killed-{best_pgid}",
-                   f"broker-server: killed process group {best_pgid} "
-                   f"({best_anon} bytes anon) at {anon}/{limit} container memory\n")
+            try:
+                reading = _read_cgroup_memory()
+            except OSError as e:
+                # Log one line at the start of an unreadable stretch, then stay
+                # silent: the check is idle until the files read again.
+                if readable_last is not False:
+                    _warn_once("cgroup-unreadable",
+                               f"broker-server: cannot read cgroup memory files ({e}); "
+                               "memory watchdog idle until they are readable\n")
+                readable_last = False
+                continue
+            readable_last = True
+            error_last = None
+            if reading is None:
+                continue
+            anon, limit = reading
+            if anon <= limit * MEM_KILL_FRACTION:
+                continue
+            # Over the line. If a kill happened recently, first let the kernel
+            # finish freeing that memory before considering another: the
+            # biggest child in the list may now be an innocent call that just
+            # happened to be checked while the reading was still high.
+            if _cooldown["pgid"] is not None:
+                if _group_pids(_cooldown["pgid"]):
+                    continue  # the killed group is not gone yet
+                if not _cooldown["deadline"]:
+                    _cooldown["deadline"] = time.time() + MEM_KILL_GRACE
+                if anon <= limit * MEM_KILL_FRACTION:
+                    _cooldown.update(pgid=None, deadline=0.0)
+                    continue
+                if time.time() < _cooldown["deadline"]:
+                    continue  # still over the line inside the grace window
+                _cooldown.update(pgid=None, deadline=0.0)
+            # The biggest child goes, the rest keep running.
+            best_pgid, best_anon = None, -1
+            for pgid in kids:
+                a = _group_anon(pgid)
+                if a > best_anon:
+                    best_pgid, best_anon = pgid, a
+            if best_pgid is None:
+                continue
+            entry = kids[best_pgid]
+            if entry["proc"].poll() is not None:
+                continue
+            try:
+                os.killpg(best_pgid, signal.SIGKILL)
+            except (ProcessLookupError, PermissionError):
+                continue
+            entry["killed"].set()
+            _cooldown.update(pgid=best_pgid, deadline=0.0)
+            _warn_once(f"killed-{best_pgid}",
+                       f"broker-server: killed process group {best_pgid} "
+                       f"({best_anon} bytes anon) at {anon}/{limit} container memory\n")
+        except Exception as e:
+            # One line at the start of a failing stretch (per exception
+            # kind), then silence: the next tick starts fresh either way.
+            kind = type(e).__name__
+            if error_last != kind:
+                _warn_once(f"watchdog-error-{kind}",
+                           f"broker-server: memory watchdog check failed ({e!r}); "
+                           "continuing on the next tick\n")
+                error_last = kind
 
 
 def _ensure_watchdog():
@@ -239,6 +298,19 @@ def _register_child(proc):
 def _unregister_child(entry):
     with _children_lock:
         _children.pop(entry["proc"].pid, None)
+
+
+def _kill_group(proc):
+    """SIGKILL a child's whole process group (each child is its own pgid).
+
+    proc.kill() would hit only the front process, leaving an aws (or shell)
+    started by the wrapper running, unregistered and invisible to the
+    watchdog. Fails quietly when the group is already gone.
+    """
+    try:
+        os.killpg(proc.pid, signal.SIGKILL)
+    except (ProcessLookupError, PermissionError):
+        pass
 
 
 def b64(raw: bytes) -> str:
@@ -329,7 +401,7 @@ def run_tool(tool, argv, stdin):
             rc = MEM_KILL_EXIT
             err_cap.feed((MEM_KILL_MSG % tool).encode())
     except subprocess.TimeoutExpired:
-        proc.kill()
+        _kill_group(proc)  # the whole group, not just the front process
         rc = proc.wait()
         rc = 124
         err_cap.feed(f"broker-server: {tool} timed out after {EXEC_TIMEOUT}s\n".encode())
@@ -417,7 +489,7 @@ class StdioRelay(threading.Thread):
             while self.proc.poll() is None and not self.dead.wait(0.1):
                 pass
             if self.proc.poll() is None:
-                self.proc.kill()
+                _kill_group(self.proc)  # the whole group, not just the front process
             rc = self.proc.wait()
             if rc < 0:
                 # Killed by a signal: the client expects a positive code.
@@ -428,10 +500,13 @@ class StdioRelay(threading.Thread):
             # can win the race and the client can close before the EOF frames.
             for t in pumps[:2]:
                 t.join()
-            _unregister_child(self.entry)
             if self.entry["killed"].is_set():
                 # The watchdog killed this tool for the container's memory:
                 # the client gets the reason on stderr, like an exec caller.
+                # It is sent before the exit frame and after the stderr EOF
+                # frame, which broker-client still reads (its socket loop only
+                # stops at the exit frame; a zero length stderr frame writes
+                # nothing and keeps going), so it is printed either way.
                 self._send(conn, 2, (MEM_KILL_MSG % self.proc.args[0]).encode())
             # The exit frame's payload is the 4 byte exit code (channel 3).
             conn.sendall(bytes([3]) + (4).to_bytes(4, "big") + rc.to_bytes(4, "big"))
@@ -439,8 +514,9 @@ class StdioRelay(threading.Thread):
             pass
         finally:
             conn.close()
+            _unregister_child(self.entry)
             if self.proc.poll() is None:
-                self.proc.kill()
+                _kill_group(self.proc)
 
     def _stdin_loop(self, conn):
         """The socket's channel 0 into the process's stdin, until EOF."""
