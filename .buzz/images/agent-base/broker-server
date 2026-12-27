@@ -115,7 +115,11 @@ class Capped:
     def result(self):
         """(stream, dropped_bytes): the capped stream with a marker at the cut."""
         if not self.dropped:
-            return bytes(self.head), 0
+            # Nothing was elided, so the whole stream survives, head and tail:
+            # between half the cap and the cap the overflow sits in tail, and
+            # returning head alone silently loses its end (staff review of
+            # PR 274).
+            return bytes(self.head) + bytes(self.tail), 0
         marker = (f"\nbroker-server: {self.name} truncated at "
                   f"{self.cap} bytes, {self.dropped} middle bytes dropped\n").encode()
         return bytes(self.head) + marker + bytes(self.tail), self.dropped

@@ -100,7 +100,16 @@ def oneshot(tool, argv):
         if n:
             dropped.append(f"{stream} lost {n} middle bytes to the cap")
     if dropped:
-        print("broker-client: " + "; ".join(dropped), file=sys.stderr)
+        # A cut result must not look like success: with the wrapper's own exit
+        # code 0 the caller would save or parse a stream with a hole in it, so
+        # exit with a dedicated code and say what to do (staff review of
+        # PR 274). A nonzero wrapper exit stays the wrapper's: it already
+        # says the call failed.
+        print("broker-client: " + "; ".join(dropped) +
+              ". The output is incomplete: ask the tool for a smaller range "
+              "or narrow the query", file=sys.stderr)
+        if resp.get("exit", 1) == 0:
+            sys.exit(75)
     sys.exit(resp.get("exit", 1))
 
 

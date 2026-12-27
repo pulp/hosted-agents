@@ -239,9 +239,44 @@ class ExecTest(unittest.TestCase):
                 env=dict(os.environ, BROKER_PORT=str(self.server.port)))
         finally:
             server_mod.MAX_OUTPUT = old
-        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(proc.returncode, 75, proc.stderr)
         self.assertIn(b"stdout lost", proc.stderr)
         self.assertIn(b"middle bytes to the cap", proc.stderr)
+
+    def test_client_truncated_success_exits_75(self):
+        # A cut result must not look like success: the wrapper exited 0, but
+        # the stream has a hole, so broker-client exits 75 and says what to do.
+        old = server_mod.MAX_OUTPUT
+        server_mod.MAX_OUTPUT = 64
+        try:
+            proc = subprocess.run(
+                [sys.executable, os.path.join(BASE, "broker-client"), "cat", "-"],
+                input=b"x" * 1000, capture_output=True,
+                env=dict(os.environ, BROKER_PORT=str(self.server.port)))
+        finally:
+            server_mod.MAX_OUTPUT = old
+        self.assertEqual(proc.returncode, 75, proc.stderr)
+        self.assertIn(b"stdout lost", proc.stderr)
+        self.assertIn(b"ask the tool for a smaller range", proc.stderr)
+
+    def test_client_truncated_failure_keeps_wrapper_exit(self):
+        # When the wrapper itself failed, its exit code already says so; the
+        # truncation warning is added but the code stays the wrapper's.
+        server = ServerThread(tools=("sh",))
+        server.start()
+        old = server_mod.MAX_OUTPUT
+        server_mod.MAX_OUTPUT = 64
+        try:
+            proc = subprocess.run(
+                [sys.executable, os.path.join(BASE, "broker-client"),
+                 "sh", "-c", f"echo {'y' * 1000}; exit 3"],
+                input=b"", capture_output=True,
+                env=dict(os.environ, BROKER_PORT=str(server.port)))
+        finally:
+            server_mod.MAX_OUTPUT = old
+            server.stop()
+        self.assertEqual(proc.returncode, 3, proc.stderr)
+        self.assertIn(b"stdout lost", proc.stderr)
 
     def test_client_stdio_roundtrip(self):
         # broker-client --stdio as a real process, the way the jira-mcp stubs
@@ -500,3 +535,39 @@ class SigtermTest(unittest.TestCase):
                 proc.wait()
         self.assertEqual(proc.returncode, 0,
                          "broker-server must exit 0 on SIGTERM, not die by signal")
+
+
+class CappedTest(unittest.TestCase):
+    """Capped alone, byte for byte (staff review of PR 274): a stream under
+    the cap must come back complete, including the part past half the cap."""
+
+    def make(self):
+        return server_mod.Capped(100, "stdout")
+
+    def test_just_under_half_intact(self):
+        c = self.make()
+        data = bytes(range(49))
+        c.feed(data)
+        self.assertEqual(c.result(), (data, 0))
+
+    def test_just_over_half_intact(self):
+        c = self.make()
+        data = bytes(range(51))
+        c.feed(data)
+        self.assertEqual(c.result(), (data, 0))
+
+    def test_exactly_cap_intact(self):
+        c = self.make()
+        data = (bytes(range(50)) * 3)[:100]
+        c.feed(data)
+        self.assertEqual(c.result(), (data, 0))
+
+    def test_one_byte_over_cap_cuts_middle(self):
+        c = self.make()
+        data = (bytes(range(50)) * 3)[:101]
+        c.feed(data)
+        out, dropped = c.result()
+        self.assertEqual(dropped, 1)
+        self.assertEqual(out[:50], data[:50])
+        self.assertEqual(out[-50:], data[-50:])
+        self.assertIn(b"truncated at 100 bytes, 1 middle bytes dropped", out)
