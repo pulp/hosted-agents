@@ -29,7 +29,7 @@ Guards:
   session: the maps drop the id synchronously before the close is sent,
   and session/new always mints a fresh id, so a late, lost or rejected
   close can only leak provider-side memory, never corrupt a turn;
-- bounded (10s per close) and capability-gated: an adapter that hangs or
+- bounded (2s per close) and capability-gated: an adapter that hangs or
   never heard of session/close is logged and skipped, never blocking the
   harness;
 - agent-exit paths queue ids too but never drain them, which is correct:
