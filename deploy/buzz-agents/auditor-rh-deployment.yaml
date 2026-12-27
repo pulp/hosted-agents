@@ -37,7 +37,7 @@ spec:
       - name: agent
         # v0.2.0 is the GitHub move (approval-check over pulp/pulp-service); built from
         # tag buzz-agent-auditor-rh-v0.2.0, pinned by registry digest.
-        image: ghcr.io/pulp/buzz-agent-auditor-rh@sha256:d65be8eeca2591ec837305f79708532a9ac53b4f9aab0560dc8c279b89b54d8b  # v0.2.10 (build 51962876275, v0.2.9 rebuilt on buzz-agent-base v0.3.8 from #198: stdin and --stdio fixes), registry digest
+        image: ghcr.io/pulp/buzz-agent-auditor-rh@sha256:bd1238a82681b2d7f82ed54e22e8d256297d83398835885900c89409f95c53d7  # v0.2.11 (build 52053854809, approval-check caches its GitHub lookups in APPROVAL_CACHE and pauses when the 60/hour budget is spent, #225), registry digest
         imagePullPolicy: IfNotPresent
         securityContext:
           allowPrivilegeEscalation: false
@@ -143,7 +143,7 @@ spec:
       # transcripts: transcripts-get forwards every call here and gets connection
       # refused (the 12-22/12-23 audits' fault, Brian's Claude staff f9be6cbf).
       - name: broker
-        image: ghcr.io/pulp/buzz-agent-auditor-rh@sha256:d65be8eeca2591ec837305f79708532a9ac53b4f9aab0560dc8c279b89b54d8b  # v0.2.10 (build 51962876275, v0.2.9 rebuilt on buzz-agent-base v0.3.8 from #198: stdin and --stdio fixes), registry digest
+        image: ghcr.io/pulp/buzz-agent-auditor-rh@sha256:bd1238a82681b2d7f82ed54e22e8d256297d83398835885900c89409f95c53d7  # v0.2.11 (build 52053854809, approval-check caches its GitHub lookups in APPROVAL_CACHE and pauses when the 60/hour budget is spent, #225), registry digest
         imagePullPolicy: IfNotPresent
         command:
         - /usr/local/bin/broker-start
