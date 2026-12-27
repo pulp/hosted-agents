@@ -211,6 +211,14 @@ not opened.
 
 Konflux checks (Brian's direction, 2026-12-15): when `pulp-bonfire-tekton` is the only failing required check, admin squash merge the PR (hosted-pulp-bot is an admin on pulp/pulp-service), with a PR comment linking the failed run and saying the check is known broken. If any other required check fails, stop and ask. Never push empty commits to retrigger, and never post `/test`: comments don't trigger Konflux on this repo.
 
+Merge readiness (Brian's Claude, 2026-12-27, staff ef315c1e): a
+pulp-service PR from our agents merges only when every check on the head
+has finished. Never merge over a pending or cancelled check, and before
+merging, explain any failure or cancellation in the PR (a comment linking
+the run and what it means). This does not replace the bonfire-only rule
+above; it adds the wait: the bonfire exception is exercised only after
+every check has finished.
+
 Within a plan's named steps you also: call the dial endpoint (a value below
 the current probability is always yours; raising it is yours only up to the
 environment's cap, which you cannot write because it lives in app-interface,
