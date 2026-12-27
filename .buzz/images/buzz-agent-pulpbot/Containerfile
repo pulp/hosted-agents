@@ -26,7 +26,7 @@ USER root
 # checksum or download path has changed, the build fails here.
 #   - oc / kubectl   downloaded, tarball verified against OC_SHA256
 #   - uv             downloaded, tarball verified against UV_SHA256
-#   - glab, gh, aws  Alpine v3.22 community packages, pinned to exact versions
+#   - glab, gh, aws  Alpine v3.24 community packages, pinned to exact versions
 #   - mcp-atlassian  uv tool, pinned version, with fastmcp and pydantic pinned too
 ARG OC_VERSION=4.16.20
 ARG OC_SHA256=7762c0ad23897772887f0d74e7593005565738fa660765a7e8110974fa4a12d8
@@ -34,7 +34,7 @@ ARG UV_VERSION=0.5.14
 ARG UV_SHA256=e1ccdfe1691c1f791d84bb6e1697e49416ca4b62103dcdf3b63772f03834f113
 ARG GLAB_VERSION=1.100.0-r2
 ARG GH_VERSION=2.97.0-r2
-ARG AWSCLI_VERSION=2.27.25-r0
+ARG AWSCLI_VERSION=2.34.63-r0
 ARG MCP_ATLASSIAN_VERSION=0.24.8
 # mcp-atlassian 0.11.9 (the old pin) built its Cloud search count from the removed
 # /rest/api/2/search endpoint, so every Jira search returned the -1 failure sentinel
