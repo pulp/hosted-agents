@@ -99,11 +99,21 @@ spec:
           valueFrom:
             fieldRef:
               fieldPath: metadata.namespace
-        # oc-pod-logs is a forwarding bin tool, so the broker refuses it
-        # unless it is listed here and the stubs test on main requires
-        # every forwarding bin tool to be listed.
+        # oc-pod-logs and vault-agent-secrets are forwarding bin tools, so
+        # the broker refuses them unless they are listed here and the stubs
+        # test on main requires every forwarding bin tool to be listed.
         - name: BROKER_TOOLS
-          value: git-credential-broker,github-api,oc-pod-logs
+          value: git-credential-broker,github-api,oc-pod-logs,vault-agent-secrets
+        # vault-agent-secrets (staff 26757913, event 2ad6b3ab): AppSRE's
+        # Vault, where the pulp-agents-cos-rh AppRole lives (MR !224629).
+        # Its role_id and secret_id arrive as the vault-role-id and
+        # vault-secret-id keys of the agent-cos-rh Secret this container
+        # already mounts at /run/secrets/agent, so no new volume is needed;
+        # the session container never mounts that Secret. The wrapper
+        # answers only two requests under app-interface/pulp/stage/agents/,
+        # never prints a value and refuses the auditor's Secret.
+        - name: VAULT_ADDR
+          value: https://vault.devshift.net
         resources:
           requests:
             cpu: 100m

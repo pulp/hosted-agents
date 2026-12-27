@@ -188,6 +188,24 @@ class ForwardingTest(unittest.TestCase):
         self.assertNotIn("GITHUB_TOKEN_FILE", src, path)
         self.assertIn("github-api", src, path)
 
+    def test_cos_rh_vault_agent_secrets(self):
+        # staff 26757913 (Brian's Claude, event 2ad6b3ab, 2026-12-27): the
+        # AppRole wrapper for the agent Secrets in Vault. Python, so the
+        # forward is execvp, and no secret path may be read before it. The
+        # auditor's Secret is refused by the wrapper itself, on top of the
+        # AppRole policy's deny (MR !224629), and every write is pinned to
+        # the version it read with a check-and-set option.
+        src, path = wrapper("buzz-agent-cos-rh", "vault-agent-secrets")
+        self.assertIn("BROKER_MODE", src, path)
+        guard = src.index("BROKER_MODE")
+        fwd = src.index('os.execvp("broker-client"')
+        self.assertLess(guard, fwd, f"{path}: the guard must come first")
+        secret = src.find("/run/secrets")
+        if secret != -1:
+            self.assertLess(fwd, secret, f"{path}: touches a secret path before forwarding")
+        self.assertIn("agent-auditor-rh", src, path)
+        self.assertIn('"cas"', src, path)
+
     def test_gh_stubs(self):
         for image in ("buzz-agent-pulpbot", "buzz-agent-experiments-rh", "buzz-agent-alcove-dev"):
             src, path = wrapper(image, "gh")

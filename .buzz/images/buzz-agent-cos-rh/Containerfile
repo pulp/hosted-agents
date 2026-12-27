@@ -3,6 +3,7 @@
 # model C: its bin tools (buzz lives in the base; these are agent-register,
 # staff-bench, cos-pending, staff-entrypoint, github-api, and the
 # restart/alive/prestop helpers, oc-pod-logs for reading this namespace's pod logs through the
+# broker, vault-agent-secrets for the AppRole wrapper over the agent Secrets in Vault through the
 # broker), the cos-pending approver list (approval-check.env), and the boot
 # resume prompt. Charter, heartbeat.md, skills and mcp.json come from the git
 # definition at .buzz/agents/cos-rh/, so a charter or heartbeat edit is a push,
@@ -41,6 +42,7 @@ RUN chmod 0755 /usr/local/bin/agent-alive-touch /usr/local/bin/agent-prestop \
       /usr/local/bin/staff-bench /usr/local/bin/cos-pending /usr/local/bin/staff-entrypoint /usr/local/bin/boot-resume \
       /usr/local/bin/github-api /usr/local/bin/cos-tick \
  && chmod 0755 /usr/local/bin/oc-pod-logs \
+ && chmod 0755 /usr/local/bin/vault-agent-secrets \
  && chmod 0644 /opt/agent/approval-check.env /opt/agent/boot-resume.md \
  && chmod -R go-w /opt/agent
 USER 1000
