@@ -38,7 +38,10 @@ RUN apk add --no-cache bash python3 tini-static \
  && cargo fetch --locked
 # The tests serve and connect on loopback. A RUN with no network gets its own
 # namespace with only its own loopback, so no runner firewall can get in the way.
+# The second run gates the refuse-empty-send patch's own tests (filter
+# empty_send) without betting the build on the rest of buzz-cli's suite.
 RUN --network=none tini-static -s -- cargo nextest run --offline --locked -p buzz-acp -j 1 \
+ && cargo nextest run --offline --locked -p buzz-cli -j 1 empty_send \
  && touch /build/tests-passed
 
 FROM docker.io/library/alpine:3.24@sha256:f59abe656b692d901e184be3445e084786602108599d2a51d229c0f5a48c71bf

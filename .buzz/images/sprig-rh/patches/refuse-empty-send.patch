@@ -1,6 +1,6 @@
-From 62efccac21d6fc554bc34408b3274cdc13fa1256 Mon Sep 17 00:00:00 2001
+From be8f7a8a21dc9197c2c3143dcf70fde48717eb15 Mon Sep 17 00:00:00 2001
 From: "cos-rh (AI agent)" <cos-rh@agents.pulpproject.org>
-Date: Sun, 27 Dec 2026 12:36:29 +0000
+Date: Sun, 27 Dec 2026 12:39:02 +0000
 Subject: [PATCH] fix(buzz-cli): refuse an empty messages send
 
 The relay accepts an empty text, so a send whose stdin redirect went
@@ -12,14 +12,18 @@ morning.
 Refuse before any network call when the final text is empty or
 whitespace and no file is attached; media-only messages stay allowed.
 
+Two tests bind the guard at the production seam against an unreachable
+client: empty text without a file is refused with the usage error, and
+empty text with a file attached gets past the guard to the upload.
+
 Co-Authored-By: Claude Code <noreply@anthropic.com>
 Signed-off-by: cos-rh (AI agent) <cos-rh@agents.pulpproject.org>
 ---
- crates/buzz-cli/src/commands/messages.rs | 7 +++++++
- 1 file changed, 7 insertions(+)
+ crates/buzz-cli/src/commands/messages.rs | 57 +++++++++++++++++++++++-
+ 1 file changed, 56 insertions(+), 1 deletion(-)
 
 diff --git a/crates/buzz-cli/src/commands/messages.rs b/crates/buzz-cli/src/commands/messages.rs
-index f80f928d..2abdaa41 100644
+index f80f928d..7d579075 100644
 --- a/crates/buzz-cli/src/commands/messages.rs
 +++ b/crates/buzz-cli/src/commands/messages.rs
 @@ -618,6 +618,13 @@ pub async fn cmd_send_message(
@@ -36,6 +40,70 @@ index f80f928d..2abdaa41 100644
      if let Some(ref r) = p.reply_to {
          validate_hex64(r)?;
      }
+@@ -1088,7 +1095,7 @@ mod tests {
+         find_root_from_tags, format_events, match_profiles_by_name, merge_message_mentions,
+         missing_members, normalize_explicit_mentions, parse_member_pubkeys,
+         resolve_names_to_pubkeys, resolve_thread_target, thread_ref_from_event,
+-        thread_ref_from_parent_tags, BuzzClient, CliError, Uuid,
++        thread_ref_from_parent_tags, BuzzClient, CliError, SendMessageParams, Uuid,
+     };
+     use buzz_sdk::mentions::{
+         extract_at_mentions_with_known, extract_at_names, match_names_to_profiles, MentionProfile,
+@@ -1153,6 +1160,54 @@ mod tests {
+         assert!(error.to_string().contains("invalid UUID"));
+     }
+ 
++    // The client points at an unreachable address: the empty-text guard fires
++    // before any network call, so these tests prove the refusal (and, with a
++    // file attached, that the call gets past it to the upload) without a relay.
++    #[tokio::test]
++    async fn empty_send_without_a_file_is_refused_before_any_network_call() {
++        let client =
++            BuzzClient::new("http://127.0.0.1:1".into(), Keys::generate(), None, None).unwrap();
++        let error = cmd_send_message(
++            &client,
++            SendMessageParams {
++                channel_id: "123e4567-e89b-12d3-a456-426614174000".into(),
++                content: "   \n\t".into(),
++                kind: None,
++                reply_to: None,
++                broadcast: false,
++                files: vec![],
++                mentions: vec![],
++            },
++        )
++        .await
++        .unwrap_err();
++
++        assert!(matches!(error, CliError::Usage(_)));
++        assert!(error.to_string().contains("refusing to send an empty message"));
++    }
++
++    #[tokio::test]
++    async fn empty_send_with_a_file_attached_is_not_refused() {
++        let client =
++            BuzzClient::new("http://127.0.0.1:1".into(), Keys::generate(), None, None).unwrap();
++        let error = cmd_send_message(
++            &client,
++            SendMessageParams {
++                channel_id: "123e4567-e89b-12d3-a456-426614174000".into(),
++                content: " ".into(),
++                kind: None,
++                reply_to: None,
++                broadcast: false,
++                files: vec!["/nonexistent/attachment.png".into()],
++                mentions: vec![],
++            },
++        )
++        .await
++        .unwrap_err();
++
++        assert!(!error.to_string().contains("refusing to send an empty message"));
++    }
++
+     #[test]
+     fn selected_event_derives_authoritative_channel_and_root() {
+         let channel = "123e4567-e89b-12d3-a456-426614174000";
 -- 
 2.54.1
 
