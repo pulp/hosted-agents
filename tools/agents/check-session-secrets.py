@@ -22,12 +22,51 @@ guard) but whose pod has no broker container to serve them. Every such
 stub then answers connection refused, so its checks silently read
 nothing. `--checks broker` runs only that rule, so CI can gate it before
 the session rule's remaining phase 2 pins roll.
+
+Both rules, and every yaml under deploy/buzz-agents, load through a
+StrictLoader that raises on a duplicated mapping key: most readers keep
+the last value, a strict one refuses the file, and the deployer is not
+the place to find out which kind it is (a doubled `initContainers:`
+reached the v0.1.11 pin PR; review, cos-rh).
 """
 import argparse
 import os
 import sys
 
 import yaml
+
+
+class StrictLoader(yaml.SafeLoader):
+    """A SafeLoader that refuses a duplicated mapping key. Most readers keep
+    the last value of a duplicate, a strict one refuses the file, and the
+    deployer is not the place to find out which kind it is: the PR 231
+    review (cos-rh) caught a doubled `initContainers:` that every
+    load path in this repo had silently accepted."""
+    def construct_mapping(self, node, deep=False):
+        seen = set()
+        for key_node, _ in node.value:
+            key = self.construct_object(key_node, deep=deep)
+            if key in seen:
+                raise yaml.constructor.ConstructorError(
+                    None, None, f"duplicate key {key!r} in mapping",
+                    key_node.start_mark)
+            seen.add(key)
+        return super().construct_mapping(node, deep=deep)
+
+
+def strict_load(path):
+    with open(path) as f:
+        return yaml.load(f, Loader=StrictLoader)
+
+
+def duplicate_violations(path):
+    """Red on any yaml under deploy/buzz-agents whose mapping repeats a key."""
+    try:
+        strict_load(path)
+    except yaml.YAMLError as e:
+        return [f"{os.path.relpath(path, os.path.dirname(DEPLOY_DIR))}: {e}"]
+    return []
+
 
 DEPLOY_DIR = os.path.join(os.path.dirname(__file__), "..", "..", "deploy", "buzz-agents")
 IMAGE_DIR = os.path.join(os.path.dirname(__file__), "..", "..", ".buzz", "images")
@@ -40,8 +79,7 @@ def allowed_refs(slug):
 
 
 def session_violations(path):
-    with open(path) as f:
-        doc = yaml.safe_load(f)
+    doc = strict_load(path)
     name = doc["metadata"]["name"]
     # Only the four agent pods (buzz-agent-<slug>) have a session container;
     # merge-bot-rh and promise-watcher-rh are plain deployments, not agents.
@@ -82,8 +120,24 @@ def session_violations(path):
         return slug, [f"{name}: no container named 'agent'"]
     out = container_violations(session, "session")
     for init in template.get("initContainers", []):
+        # The broker may run as a native sidecar (an initContainer with
+        # restartPolicy Always, alcove-dev since the v0.1.11 pin): it is the
+        # credential holder, so its Secret mounts are its job. As a plain
+        # container it was never in this check; as an init container it is
+        # skipped, exactly like the transcripts sidecar.
+        # The name alone is not the sidecar (PR 231 review, cos-rh):
+        # an init container named broker without restartPolicy:
+        # Always runs once and is gone, so it must meet both, name and
+        # restartPolicy, to be skipped.
+        if is_native_sidecar_broker(init):
+            continue
         out += container_violations(init, f"init container {init['name']}")
     return slug, out
+
+
+def is_native_sidecar_broker(container):
+    return (container.get("name") == "broker"
+            and container.get("restartPolicy") == "Always")
 
 
 def image_stubs(slug):
@@ -118,8 +172,7 @@ def broker_violations(path):
     """Fail when the image ships broker stubs but the pod has no broker container
     to serve them (the 12-22/12-23 audits' fault: every stub call got connection
     refused, so no transcripts were read)."""
-    with open(path) as f:
-        doc = yaml.safe_load(f)
+    doc = strict_load(path)
     name = doc["metadata"]["name"]
     if not name.startswith("buzz-agent-"):
         return None, []
@@ -127,7 +180,15 @@ def broker_violations(path):
     stubs = image_stubs(slug)
     if not stubs:
         return slug, []
-    containers = [c.get("name") for c in doc["spec"]["template"]["spec"].get("containers", [])]
+    spec = doc["spec"]["template"]["spec"]
+    containers = [c.get("name") for c in spec.get("containers", [])]
+    # A native sidecar broker (initContainer with restartPolicy Always)
+    # serves the stubs the same way a plain broker container does. An init
+    # container named broker without restartPolicy: Always runs once and is
+    # gone before the session starts, so it serves nothing (PR 231 review,
+    # cos-rh): both, name and restartPolicy, are required.
+    containers += ["broker" for c in spec.get("initContainers", [])
+                   if is_native_sidecar_broker(c)]
     if "broker" not in containers:
         return slug, [f"{name}: the image ships broker stubs ({', '.join(stubs)}) "
                       f"but the pod has no broker container to serve them"]
@@ -143,8 +204,21 @@ def main():
     args = ap.parse_args()
     checks = {c.strip() for c in args.checks.split(",") if c.strip()}
     failures = []
+    # Every yaml under deploy/buzz-agents, not only deployments: a duplicated
+    # mapping key is a fault in any of them, and this check is the place it
+    # fails (PR 231 review, cos-rh: a doubled `initContainers:` had
+    # passed every load path in this repo). A file that failed here is not
+    # fed to the rules below: they load through the same StrictLoader and
+    # would only crash on it.
+    duplicated = set()
     for fn in sorted(os.listdir(DEPLOY_DIR)):
-        if not fn.endswith("-deployment.yaml"):
+        if fn.endswith((".yaml", ".yml")):
+            dups = duplicate_violations(os.path.join(DEPLOY_DIR, fn))
+            failures += dups
+            if dups:
+                duplicated.add(fn)
+    for fn in sorted(os.listdir(DEPLOY_DIR)):
+        if not fn.endswith("-deployment.yaml") or fn in duplicated:
             continue
         path = os.path.join(DEPLOY_DIR, fn)
         slug, violations = session_violations(path)

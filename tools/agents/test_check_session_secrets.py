@@ -18,6 +18,8 @@ import sys
 import tempfile
 import unittest
 
+import yaml
+
 sys.path.insert(0, os.path.dirname(__file__))
 
 _spec = importlib.util.spec_from_file_location(
@@ -185,6 +187,23 @@ class SessionSecretFree(unittest.TestCase):
 """)
         self.assertEqual(violations, [])
 
+    def test_native_sidecar_broker_mounts_are_not_checked(self):
+        # The broker as a native sidecar (initContainer with restartPolicy
+        # Always) is still the credential holder; its mounts are its job,
+        # exactly as in test_broker_container_mounts_are_not_checked.
+        violations = self.check(SESSION_ENV_PAIR + """      initContainers:
+      - name: broker
+        restartPolicy: Always
+        volumeMounts:
+        - name: agent-secret
+          mountPath: /run/secrets/agent
+      volumes:
+      - name: agent-secret
+        secret:
+          secretName: agent-fixture
+""")
+        self.assertEqual(violations, [])
+
     def test_broker_container_mounts_are_not_checked(self):
         violations = self.check(SESSION_ENV_PAIR + """      - name: broker
         volumeMounts:
@@ -196,6 +215,24 @@ class SessionSecretFree(unittest.TestCase):
           secretName: agent-fixture
 """)
         self.assertEqual(violations, [])
+
+    def test_plain_init_container_named_broker_is_checked(self):
+        # The name alone is not the sidecar (PR 231 review, cos-rh):
+        # an init container named broker without restartPolicy:
+        # Always runs once and is gone, so its Secret mounts stay a
+        # violation, unlike the native sidecar above.
+        violations = self.check(SESSION_ENV_PAIR + """      initContainers:
+      - name: broker
+        volumeMounts:
+        - name: agent-secret
+          mountPath: /run/secrets/agent
+      volumes:
+      - name: agent-secret
+        secret:
+          secretName: agent-fixture
+""")
+        self.assertEqual(len(violations), 1)
+        self.assertIn("init container broker mounts Secret volume", violations[0])
 
 
 class BrokerContainer(unittest.TestCase):
@@ -252,6 +289,39 @@ class BrokerContainer(unittest.TestCase):
 """)
         self.assertEqual(violations, [])
 
+    def test_stub_image_with_native_sidecar_broker_is_clean(self):
+        # A broker as a native sidecar (initContainer with restartPolicy
+        # Always) serves the stubs the same way a plain broker container does.
+        self.write_stubs("fixture", ["transcripts-get"])
+        slug, violations = self.check("fixture", """spec:
+  template:
+    spec:
+      containers:
+      - name: agent
+      initContainers:
+      - name: broker
+        restartPolicy: Always
+""")
+        self.assertEqual(violations, [])
+
+    def test_plain_init_container_named_broker_does_not_serve_stubs(self):
+        # An init container named broker without restartPolicy: Always runs
+        # once and is gone before the session starts, so it does not count
+        # as the container that serves the stubs (PR 231 review, cos-rh):
+        # the broker rule must still fail.
+        self.write_stubs("fixture", ["transcripts-get"])
+        slug, violations = self.check("fixture", """spec:
+  template:
+    spec:
+      containers:
+      - name: agent
+      initContainers:
+      - name: broker
+""")
+        self.assertEqual(violations, [
+            "buzz-agent-fixture: the image ships broker stubs (transcripts-get) "
+            "but the pod has no broker container to serve them"])
+
     def test_image_without_stubs_is_clean(self):
         self.write_stubs("fixture", ["plain"])
         slug, violations = self.check("fixture", """spec:
@@ -261,6 +331,67 @@ class BrokerContainer(unittest.TestCase):
       - name: agent
 """)
         self.assertEqual(violations, [])
+
+
+class DuplicateKeys(unittest.TestCase):
+    """A duplicated mapping key in any yaml under deploy/buzz-agents is a
+    fault: most readers keep the last value, a strict one refuses the file,
+    and the deployer is not the place to find out which kind it is (a
+    doubled `initContainers:` reached PR 231; review, cos-rh)."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+
+    def test_doubled_initcontainers_fails(self):
+        # The exact case from the PR 231 review: `initContainers:` twice.
+        path = os.path.join(self.tmp.name, "fixture-deployment.yaml")
+        with open(path, "w") as f:
+            f.write(HEADER + """spec:
+  template:
+    spec:
+      containers:
+      - name: agent
+      initContainers:
+      initContainers:
+      - name: broker
+        restartPolicy: Always
+""")
+        violations = check_session_secrets.duplicate_violations(path)
+        self.assertEqual(len(violations), 1)
+        self.assertIn("duplicate key 'initContainers'", violations[0])
+
+    def test_unique_keys_are_clean(self):
+        path = os.path.join(self.tmp.name, "fixture-deployment.yaml")
+        with open(path, "w") as f:
+            f.write(HEADER + """spec:
+  template:
+    spec:
+      containers:
+      - name: agent
+      initContainers:
+      - name: broker
+        restartPolicy: Always
+""")
+        self.assertEqual(check_session_secrets.duplicate_violations(path), [])
+
+    def test_session_rule_also_refuses_a_duplicate(self):
+        # Both rules load through StrictLoader, so a duplicated key cannot
+        # slip past the session rule either.
+        path = os.path.join(self.tmp.name, "fixture-deployment.yaml")
+        with open(path, "w") as f:
+            f.write(HEADER + """spec:
+  template:
+    spec:
+      containers:
+      - name: agent
+      initContainers:
+      initContainers:
+      - name: broker
+        restartPolicy: Always
+""")
+        with self.assertRaises(yaml.constructor.ConstructorError):
+            check_session_secrets.session_violations(path)
 
 
 class RealDeployments(unittest.TestCase):
@@ -290,6 +421,14 @@ class RealDeployments(unittest.TestCase):
         lines = [l for l in proc.stdout.splitlines() if l.startswith("FAIL")]
         self.assertEqual(lines, [],
                          "a deployment lost its broker container")
+
+    def test_no_duplicated_key_in_deploy_dir(self):
+        for fn in sorted(os.listdir(REPO_DEPLOY)):
+            if fn.endswith((".yaml", ".yml")):
+                self.assertEqual(
+                    check_session_secrets.duplicate_violations(
+                        os.path.join(REPO_DEPLOY, fn)), [],
+                    f"duplicated mapping key in {fn}")
 
 
 if __name__ == "__main__":
