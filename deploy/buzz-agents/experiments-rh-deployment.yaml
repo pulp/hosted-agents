@@ -59,6 +59,121 @@ spec:
         seccompProfile:
           type: RuntimeDefault
       terminationGracePeriodSeconds: 3600
+
+      # The secret-broker sidecar, as a native sidecar (initContainer with
+      # restartPolicy Always), the same shape as alcove-dev in PR 231: it starts
+      # and goes ready before the agent container starts, and it keeps running
+      # for the life of the pod, so an agent finishing its last turn keeps its
+      # broker stubs (gh, glab, oc, aws) until it is really done.
+      initContainers:
+      # The secret-broker sidecar (minimal step, 2026-12-17): the v0.1.3 image
+      # turns every credential wrapper into a broker stub, and this container
+      # is the half that holds the credentials and serves the allowlisted
+      # wrapper calls on 127.0.0.1:8787, plus the transcript leak alarm. Same
+      # image as the session container, broker-start entrypoint. The session
+      # container keeps its mounts for now; moving them out entirely is the
+      # leak-proofing promise line's step, not this one.
+      - name: broker
+        image: ghcr.io/pulp/buzz-agent-experiments-rh@sha256:5029003b0025a23b145890d57519069c16c199dc455de78fed7aea2451a2085d  # v0.1.13, registry digest
+        imagePullPolicy: IfNotPresent
+        command:
+        - /usr/local/bin/broker-start
+        restartPolicy: Always
+        securityContext:
+          allowPrivilegeEscalation: false
+          capabilities:
+            drop:
+            - ALL
+        env:
+        - name: BROKER_MODE
+          value: '1'
+        - name: AGENT_SLUG
+          value: experiments-rh
+        - name: HOME
+          value: /home/agent
+        # The alarm signs as this pod's agent identity and posts to the bench
+        # channel, mentioning Brian.
+        - name: BUZZ_RELAY_URL
+          value: wss://buzz-rh.bouterse.casa
+        - name: BUZZ_PRIVATE_KEY
+          valueFrom:
+            secretKeyRef:
+              name: agent-experiments-rh
+              key: nsec
+        - name: ALARM_CHANNEL
+          value: 8e6e9fac-1d88-4354-b0d4-a61c375a2b37
+        - name: ALARM_MENTION
+          value: 763c87084f3b5afb6c422411601d135c57545bdc14a8d46499c1130c1b5735c1
+        # The state PVC mounted one level under TRANSCRIPTS_ROOT, the layout the
+        # alarm's glob expects: /state/rh/claude/projects/*/*.jsonl.
+        - name: TRANSCRIPTS_ROOT
+          value: /state
+        - name: BROKER_TOOLS
+          value: clearance-watch,cloudwatch-logs,gabi-query,gh,git-credential-broker,glab,jira-selftest,oc-ro,rds-pi,reach-selftest,sumo-search
+        - name: BROKER_SPAWN_TOOLS
+          value: jira-mcp
+        resources:
+          requests:
+            cpu: 100m
+            memory: 128Mi
+          limits:
+            cpu: 500m
+            memory: 512Mi
+        # broker-server binds 127.0.0.1 only (binding the pod IP would expose
+        # the broker to the cluster network), so an httpGet probe on the pod IP
+        # always gets connection refused and the pod never goes Ready. Probe
+        # from inside the container instead.
+        readinessProbe:
+          exec:
+            command:
+            - python3
+            - -c
+            - 'import sys, urllib.request; sys.exit(0 if urllib.request.urlopen("http://127.0.0.1:8787/healthz", timeout=5).status == 200 else 1)'
+          initialDelaySeconds: 5
+          periodSeconds: 10
+        volumeMounts:
+        - name: state
+          mountPath: /state/rh
+          readOnly: true
+        # The alarm's state (seen offsets and reported value hashes) lives on
+        # the state PVC, so a pod restart does not re-alarm on old
+        # transcripts. subPath rh/leak-alarm is inside the PVC's existing
+        # top-level directory (the same tree mounted read only at /state/rh
+        # above) and kubelet creates the subPath directory before the pod
+        # starts; the state file lands outside the projects glob the alarm scans.
+        - name: state
+          mountPath: /var/lib/leak-alarm
+          subPath: rh/leak-alarm
+        - name: broker-home
+          mountPath: /home/agent
+        - name: agent-secret
+          mountPath: /run/secrets/agent
+          readOnly: true
+        - name: cloudwatch-logs
+          mountPath: /run/secrets/cloudwatch-logs
+          readOnly: true
+        # The six read-only Secrets the rds-pi and oc-ro wrappers read
+        # (app-interface !223699 and !224109), same mounts as the session
+        # container and same optional sync-lag behavior.
+        - name: pi-prod
+          mountPath: /run/secrets/performance-insights-prod
+          readOnly: true
+        - name: pi-stage
+          mountPath: /run/secrets/performance-insights-stage
+          readOnly: true
+        - name: ro-pulp-prod
+          mountPath: /run/secrets/readonly/pulp-prod
+          readOnly: true
+        - name: ro-pulp-prod-workers
+          mountPath: /run/secrets/readonly/pulp-prod-workers
+          readOnly: true
+        - name: ro-pulp-stage
+          mountPath: /run/secrets/readonly/pulp-stage
+          readOnly: true
+        - name: ro-pulp-stage-workers
+          mountPath: /run/secrets/readonly/pulp-stage-workers
+          readOnly: true
+
       containers:
       - name: agent
         # buzz-agent-experiments-rh-v0.1.3 (built from 77e1b93, the PR 22
@@ -165,112 +280,6 @@ spec:
           mountPath: /home/agent
         - name: session
           mountPath: /run/agent-session
-      # The secret-broker sidecar (minimal step, 2026-12-17): the v0.1.3 image
-      # turns every credential wrapper into a broker stub, and this container
-      # is the half that holds the credentials and serves the allowlisted
-      # wrapper calls on 127.0.0.1:8787, plus the transcript leak alarm. Same
-      # image as the session container, broker-start entrypoint. The session
-      # container keeps its mounts for now; moving them out entirely is the
-      # leak-proofing promise line's step, not this one.
-      - name: broker
-        image: ghcr.io/pulp/buzz-agent-experiments-rh@sha256:5029003b0025a23b145890d57519069c16c199dc455de78fed7aea2451a2085d  # v0.1.13, registry digest
-        imagePullPolicy: IfNotPresent
-        command:
-        - /usr/local/bin/broker-start
-        securityContext:
-          allowPrivilegeEscalation: false
-          capabilities:
-            drop:
-            - ALL
-        env:
-        - name: BROKER_MODE
-          value: '1'
-        - name: AGENT_SLUG
-          value: experiments-rh
-        - name: HOME
-          value: /home/agent
-        # The alarm signs as this pod's agent identity and posts to the bench
-        # channel, mentioning Brian.
-        - name: BUZZ_RELAY_URL
-          value: wss://buzz-rh.bouterse.casa
-        - name: BUZZ_PRIVATE_KEY
-          valueFrom:
-            secretKeyRef:
-              name: agent-experiments-rh
-              key: nsec
-        - name: ALARM_CHANNEL
-          value: 8e6e9fac-1d88-4354-b0d4-a61c375a2b37
-        - name: ALARM_MENTION
-          value: 763c87084f3b5afb6c422411601d135c57545bdc14a8d46499c1130c1b5735c1
-        # The state PVC mounted one level under TRANSCRIPTS_ROOT, the layout the
-        # alarm's glob expects: /state/rh/claude/projects/*/*.jsonl.
-        - name: TRANSCRIPTS_ROOT
-          value: /state
-        - name: BROKER_TOOLS
-          value: clearance-watch,cloudwatch-logs,gabi-query,gh,git-credential-broker,glab,jira-selftest,oc-ro,rds-pi,reach-selftest,sumo-search
-        - name: BROKER_SPAWN_TOOLS
-          value: jira-mcp
-        resources:
-          requests:
-            cpu: 100m
-            memory: 128Mi
-          limits:
-            cpu: 500m
-            memory: 512Mi
-        # broker-server binds 127.0.0.1 only (binding the pod IP would expose
-        # the broker to the cluster network), so an httpGet probe on the pod IP
-        # always gets connection refused and the pod never goes Ready. Probe
-        # from inside the container instead.
-        readinessProbe:
-          exec:
-            command:
-            - python3
-            - -c
-            - 'import sys, urllib.request; sys.exit(0 if urllib.request.urlopen("http://127.0.0.1:8787/healthz", timeout=5).status == 200 else 1)'
-          initialDelaySeconds: 5
-          periodSeconds: 10
-        volumeMounts:
-        - name: state
-          mountPath: /state/rh
-          readOnly: true
-        # The alarm's state (seen offsets and reported value hashes) lives on
-        # the state PVC, so a pod restart does not re-alarm on old
-        # transcripts. subPath rh/leak-alarm is inside the PVC's existing
-        # top-level directory (the same tree mounted read only at /state/rh
-        # above) and kubelet creates the subPath directory before the pod
-        # starts; the state file lands outside the projects glob the alarm scans.
-        - name: state
-          mountPath: /var/lib/leak-alarm
-          subPath: rh/leak-alarm
-        - name: broker-home
-          mountPath: /home/agent
-        - name: agent-secret
-          mountPath: /run/secrets/agent
-          readOnly: true
-        - name: cloudwatch-logs
-          mountPath: /run/secrets/cloudwatch-logs
-          readOnly: true
-        # The six read-only Secrets the rds-pi and oc-ro wrappers read
-        # (app-interface !223699 and !224109), same mounts as the session
-        # container and same optional sync-lag behavior.
-        - name: pi-prod
-          mountPath: /run/secrets/performance-insights-prod
-          readOnly: true
-        - name: pi-stage
-          mountPath: /run/secrets/performance-insights-stage
-          readOnly: true
-        - name: ro-pulp-prod
-          mountPath: /run/secrets/readonly/pulp-prod
-          readOnly: true
-        - name: ro-pulp-prod-workers
-          mountPath: /run/secrets/readonly/pulp-prod-workers
-          readOnly: true
-        - name: ro-pulp-stage
-          mountPath: /run/secrets/readonly/pulp-stage
-          readOnly: true
-        - name: ro-pulp-stage-workers
-          mountPath: /run/secrets/readonly/pulp-stage-workers
-          readOnly: true
       - name: transcripts
         image: ghcr.io/pulp/buzz-transcripts@sha256:68fceb2869c6804ff3899846134e507de47a7fdd9ad90e3382e3b38d4acd320e  # v0.1.4 (8dc80571), registry digest
         imagePullPolicy: IfNotPresent
