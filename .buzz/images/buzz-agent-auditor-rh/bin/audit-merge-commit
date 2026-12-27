@@ -48,6 +48,8 @@ import subprocess
 import sys
 import tempfile
 
+os.environ["BUZZ_OUTPUT_FORMAT"] = "json"  # agent output format drops sig and folds e tags; this reads raw events
+
 REPO = "pulp/hosted-agents"
 STAFF_CHANNEL = os.environ.get(
     "STAFF_CHANNEL", "ab32a1ee-7b21-4187-a556-de579d1c6a7a")

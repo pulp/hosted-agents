@@ -174,6 +174,7 @@ import subprocess
 import sys
 import time
 import urllib.request
+os.environ["BUZZ_OUTPUT_FORMAT"] = "json"  # buzz-acp sessions default to agent format, which drops sig and folds e tags
 
 # ---- BIP-340 Schnorr verification (reference algorithm, stdlib only) ----
 P = 0xFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFEFFFFFC2F

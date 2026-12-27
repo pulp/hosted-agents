@@ -53,6 +53,8 @@ import subprocess
 import sys
 import time
 
+os.environ["BUZZ_OUTPUT_FORMAT"] = "json"  # agent output format drops sig and folds e tags; this reads raw events
+
 # Presentation-only fallbacks: no keys or channels are baked in (they come from
 # BAKED_ENV, or PENDING_ENV for off-image tests; anything else fails closed).
 DEFAULTS = {

@@ -5,6 +5,7 @@
 # Writes stopping-at first (the replay floor), then announces under a hard 22s
 # cap; the pod's termination grace period is 300s.
 set -uo pipefail
+export BUZZ_OUTPUT_FORMAT=json  # agent format drops sig and folds e tags; we parse raw events
 dir=${AGENT_RESTART_DIR:-/state/restart}
 self=${AGENT_PUBKEY:-}
 

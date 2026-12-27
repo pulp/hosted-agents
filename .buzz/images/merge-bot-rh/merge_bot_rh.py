@@ -37,6 +37,8 @@ import signal
 import subprocess
 import sys
 import time
+
+os.environ["BUZZ_OUTPUT_FORMAT"] = "json"  # agent output format drops sig and folds e tags; the bot verifies raw events
 import urllib.error
 import urllib.request
 

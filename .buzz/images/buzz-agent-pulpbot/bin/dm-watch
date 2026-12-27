@@ -20,6 +20,7 @@
 # passes the same <requester-hex> and <file> to oc-login or gabi-query, so dm-watch
 # never has to print the path.
 set -uo pipefail
+export BUZZ_OUTPUT_FORMAT=json  # agent format drops sig and folds e tags; we parse raw events
 
 channel=""; from=""; since=""; name=""; poll=30; max=240
 while [ $# -gt 0 ]; do

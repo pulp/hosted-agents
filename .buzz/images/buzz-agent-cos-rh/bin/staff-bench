@@ -6,6 +6,7 @@
 #   staff-bench wait CHANNEL EVENT_ID [MAX_SECS]           wait until the agent replied and the thread is quiet 90s
 # Uses your own relay (BUZZ_RELAY_URL) and key.
 set -euo pipefail
+export BUZZ_OUTPUT_FORMAT=json  # agent format drops sig and folds e tags; we parse raw events
 : "${BUZZ_RELAY_URL:?}" "${AGENT_PUBKEY:?}"
 show() { jq -r 'if type=="array" then .[] | "--- \(.pubkey[0:8]) \(.created_at)\n\(.content)" else empty end'; }
 case ${1:-} in
