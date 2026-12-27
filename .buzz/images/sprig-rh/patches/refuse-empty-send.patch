@@ -1,0 +1,41 @@
+From 62efccac21d6fc554bc34408b3274cdc13fa1256 Mon Sep 17 00:00:00 2001
+From: "cos-rh (AI agent)" <cos-rh@agents.pulpproject.org>
+Date: Sun, 27 Dec 2026 12:36:29 +0000
+Subject: [PATCH] fix(buzz-cli): refuse an empty messages send
+
+The relay accepts an empty text, so a send whose stdin redirect went
+wrong (a trailing </dev/null after < file, a pipe that fed another
+command) posts a bare mention that wakes its target for nothing and
+costs the target a turn. An always-on agent did this four times in one
+morning.
+
+Refuse before any network call when the final text is empty or
+whitespace and no file is attached; media-only messages stay allowed.
+
+Co-Authored-By: Claude Code <noreply@anthropic.com>
+Signed-off-by: cos-rh (AI agent) <cos-rh@agents.pulpproject.org>
+---
+ crates/buzz-cli/src/commands/messages.rs | 7 +++++++
+ 1 file changed, 7 insertions(+)
+
+diff --git a/crates/buzz-cli/src/commands/messages.rs b/crates/buzz-cli/src/commands/messages.rs
+index f80f928d..2abdaa41 100644
+--- a/crates/buzz-cli/src/commands/messages.rs
++++ b/crates/buzz-cli/src/commands/messages.rs
+@@ -618,6 +618,13 @@ pub async fn cmd_send_message(
+     // bugs for agent and human users alike.
+     p.content = read_or_stdin(&p.content)?;
+     validate_content_size(&p.content)?;
++    // The relay accepts an empty text, but no caller wants one: an agent
++    // whose stdin redirect went wrong sends a bare mention that wakes its
++    // target for nothing. Refuse before any network call, unless a file is
++    // attached (media-only messages are legitimate).
++    if p.files.is_empty() && p.content.trim().is_empty() {
++        return Err(CliError::Usage("refusing to send an empty message: --content - read no text (stdin was empty or closed); pass text via --content or a file on stdin, or attach a file to send media without text".into()));
++    }
+     if let Some(ref r) = p.reply_to {
+         validate_hex64(r)?;
+     }
+-- 
+2.54.1
+
