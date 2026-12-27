@@ -102,6 +102,10 @@ sleep 1; echo "# t, changed" > "$R/.buzz/agents/t/charter.md"; git -C "$R" commi
 for i in $(seq 1 40); do [ -s "$OUT/term-at" ] && break; sleep 1; done
 GOT=$(( $(cat "$OUT/term-at" 2>/dev/null || echo 0) - changed ))
 check "a reload waits for the turn to go quiet (got SIGTERM ${GOT}s after the change)" '[ $GOT -ge 15 ] && [ $GOT -le 25 ]'
+# The reload's start_acp rotates the turn log once the restarted buzz-acp is
+# up; poll for it so the check does not race the restart.
+for i in $(seq 1 30); do [ -f "$S/turns.log.1" ] && break; sleep 1; done
+check "the reload rotates the turn log, keeping the pre-reload run" 'grep -q "turn starting for channel t" "$S/turns.log.1"'
 kill -TERM $pid; wait $pid 2>/dev/null
 
 # A definition change during a turn that never ends: the reload hold has no
@@ -160,6 +164,9 @@ jq -n --arg ch "$CH2" --arg th "${ROOT2:0:8}" --arg root "$ROOT2" --arg wt "$WT2
       --arg br main --argjson at "$(date +%s)" \
   '{n:1, at:$at, label:("channel "+$ch+" (thread:"+$th+")"), channel:$ch, thread:$th,
     root:$root, conversation:false, worktree:$wt, branch:$br}' > "$S/restart/cut-turns/100-1.json"
+# A turn log left by the previous run: the fresh start keeps it as turns.log.1
+# instead of truncating it away.
+echo "turn complete for channel t (previous run)" > "$S/turns.log"
 AGENT_SLUG=t AGENT_DEFINITION_REPO="file://$R" AGENT_DEFINITION_REF=main AGENT_REVISION=test \
 AGENT_STATE_DIR="$S" AGENT_SECRET_DIR="$W/sec" BUZZ_ACP_BIN=fake-acp TURN=60 \
 AGENT_SESSION_DIR="$W/session" AGENT_PUBKEY="$PK2" CUT_RESUME_DELAY=1 \
@@ -170,6 +177,8 @@ sleep 2
 check "the resume task ran with the thread, worktree and branch in its prompt" \
   'grep -q -- "--event $ROOT2" "$OUT/task-prompt" && grep -q "worktree $WT2" "$OUT/task-prompt" && grep -q "branch main" "$OUT/task-prompt"'
 check "the resume task is held for by the turn log" 'grep -q "turn starting for cut-resume" "$S/turns.log"'
+check "a fresh start keeps the previous run's turn log as turns.log.1" \
+  'grep -q "turn complete for channel t (previous run)" "$S/turns.log.1"'
 check "the record is removed once its task has run" '[ ! -e "$S/restart/cut-turns/100-1.json" ]'
 kill -TERM $pid; wait $pid 2>/dev/null
 
