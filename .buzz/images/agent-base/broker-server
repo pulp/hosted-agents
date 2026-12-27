@@ -39,6 +39,17 @@ containers and nobody else. Two endpoints:
 
   GET /healthz -> "ok". The deployment's readiness probe.
 
+The output cap bounds what the broker itself buffers, but a wrapper can grow
+the container past its memory limit all on its own (aws logs filter-log-events
+collects every page before printing; PulpBot's 24h read, 2026-12-27, took the
+512 MiB sidecar to OOMKilled before the cap saw a byte). While any child runs,
+a watchdog thread reads the container's cgroup v2 memory (anon from
+memory.stat against memory.max, so page cache doesn't count) about five times
+a second, and over 75% of the limit kills the process group of the child
+using the most memory: that call exits 75 and its stderr says why, the broker
+and the other calls go on. If the cgroup files can't be read the watchdog
+logs that once and stays idle for that tick.
+
 Nothing here ever echoes a credential: the wrappers do the talking, and their
 output is whatever they choose to print.
 """
@@ -51,6 +62,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 BIND_HOST = os.environ.get("BROKER_BIND_HOST", "127.0.0.1")
@@ -79,6 +91,154 @@ SPAWN_TOOLS = [t for t in os.environ.get("BROKER_SPAWN_TOOLS", "jira-mcp").split
 # (mkdtemp's 0700), never the ambient one. A command that needs a repo must
 # name it (-R/--repo, --head), never the directory it happens to run in.
 WORK_DIR = tempfile.mkdtemp(prefix="broker-tool-cwd-")
+# Container memory watchdog (see module docstring). cgroup v2 paths, module
+# globals so tests can point them at plain files.
+CGROUP_DIR = os.environ.get("BROKER_CGROUP_DIR", "/sys/fs/cgroup")
+MEMORY_STAT = os.path.join(CGROUP_DIR, "memory.stat")
+MEMORY_MAX = os.path.join(CGROUP_DIR, "memory.max")
+MEM_CHECK_INTERVAL = float(os.environ.get("BROKER_MEM_CHECK_INTERVAL", "0.2"))
+MEM_KILL_FRACTION = float(os.environ.get("BROKER_MEM_KILL_FRACTION", "0.75"))
+# Exit code for a call the watchdog stopped, and the message that goes with
+# it: the caller must read less, not retry the same thing.
+MEM_KILL_EXIT = 75
+MEM_KILL_MSG = ("broker-server: %s was stopped for using too much memory; "
+                "ask for a shorter time range, or pass --max-items (aws) to read less at once\n")
+
+# Live children: pgid -> {"proc": Popen, "killed": Event}. The watchdog kills
+# a whole process group (an aws read shells out), so every child starts in
+# its own session (start_new_session=True) and is registered here from spawn
+# until it is reaped.
+_children = {}
+_children_lock = threading.Lock()
+_watchdog_started = False
+_warned = {}
+
+
+def _warn_once(key, msg):
+    """Log to stderr the first time a key's warning happens (tests read _warned)."""
+    n = _warned.get(key, 0)
+    _warned[key] = n + 1
+    if n:
+        return
+    sys.stderr.write(msg)
+
+
+def _read_cgroup_memory():
+    """(anon, limit) for this container, or None when no limit is set.
+
+    anon only, from memory.stat, so page cache a wrapper warmed doesn't count
+    against it. Raises OSError when the cgroup files can't be read.
+    """
+    with open(MEMORY_MAX) as f:
+        limit_raw = f.read().strip()
+    if limit_raw == "max":
+        return None
+    limit = int(limit_raw)
+    with open(MEMORY_STAT) as f:
+        for line in f:
+            if line.startswith("anon "):
+                return int(line.split()[1]), limit
+    return None
+
+
+def _group_anon(pgid):
+    """Total anonymous memory of every process in one child's group."""
+    total = 0
+    for entry in os.listdir("/proc"):
+        if not entry.isdigit():
+            continue
+        try:
+            with open(f"/proc/{entry}/stat") as f:
+                stat = f.read()
+            # state(0) ppid(1) pgrp(2) after the comm field, whose content can
+            # itself contain spaces and parens, so parse from its last ')'.
+            pgrp = int(stat[stat.rindex(")") + 2:].split()[2])
+        except (OSError, ValueError):
+            continue
+        if pgrp != pgid:
+            continue
+        try:
+            with open(f"/proc/{entry}/smaps_rollup") as f:
+                for line in f:
+                    if line.startswith("Anonymous:"):
+                        total += int(line.split()[1])
+                        break
+        except OSError:
+            continue
+    return total
+
+
+def _memory_watchdog():
+    """Kill the biggest child when the container runs over its memory limit."""
+    readable_last = None  # None until the first read, for the log-once rule
+    while True:
+        time.sleep(MEM_CHECK_INTERVAL)
+        with _children_lock:
+            kids = dict(_children)
+        if not kids:
+            continue
+        try:
+            reading = _read_cgroup_memory()
+        except OSError as e:
+            # Log one line at the start of an unreadable stretch, then stay
+            # silent: the check is idle until the files read again.
+            if readable_last is not False:
+                _warn_once("cgroup-unreadable",
+                           f"broker-server: cannot read cgroup memory files ({e}); "
+                           "memory watchdog idle until they are readable\n")
+            readable_last = False
+            continue
+        readable_last = True
+        if reading is None:
+            continue
+        anon, limit = reading
+        if anon <= limit * MEM_KILL_FRACTION:
+            continue
+        # Over the line: the biggest child goes, the rest keep running.
+        best_pgid, best_anon = None, -1
+        for pgid in kids:
+            a = _group_anon(pgid)
+            if a > best_anon:
+                best_pgid, best_anon = pgid, a
+        if best_pgid is None:
+            continue
+        entry = kids[best_pgid]
+        if entry["proc"].poll() is not None:
+            continue
+        try:
+            os.killpg(best_pgid, signal.SIGKILL)
+        except (ProcessLookupError, PermissionError):
+            continue
+        entry["killed"].set()
+        _warn_once(f"killed-{best_pgid}",
+                   f"broker-server: killed process group {best_pgid} "
+                   f"({best_anon} bytes anon) at {anon}/{limit} container memory\n")
+
+
+def _ensure_watchdog():
+    """Start the single watchdog thread when the first child is spawned."""
+    global _watchdog_started
+    if _watchdog_started:
+        return
+    with _children_lock:
+        if _watchdog_started:
+            return
+        _watchdog_started = True
+    threading.Thread(target=_memory_watchdog, daemon=True).start()
+
+
+def _register_child(proc):
+    """Track one running child so the watchdog can kill its group if needed."""
+    _ensure_watchdog()
+    entry = {"proc": proc, "killed": threading.Event()}
+    with _children_lock:
+        _children[proc.pid] = entry
+    return entry
+
+
+def _unregister_child(entry):
+    with _children_lock:
+        _children.pop(entry["proc"].pid, None)
 
 
 def b64(raw: bytes) -> str:
@@ -144,9 +304,11 @@ def run_tool(tool, argv, stdin):
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             cwd=WORK_DIR,
+            start_new_session=True,  # own process group, so the watchdog can kill the whole tree
         )
     except FileNotFoundError:
         return 127, b"", f"broker-server: {tool} is not installed in this image".encode(), 0, 0
+    entry = _register_child(proc)
     out_cap, err_cap = Capped(MAX_OUTPUT, "stdout"), Capped(MAX_OUTPUT, "stderr")
     # Both pipes must be drained while the wrapper runs or a chatty one blocks
     # on a full pipe, and stdin must be written from its own thread or a
@@ -160,11 +322,19 @@ def run_tool(tool, argv, stdin):
         t.start()
     try:
         rc = proc.wait(timeout=EXEC_TIMEOUT)
+        if entry["killed"].is_set():
+            # The watchdog killed this group for the container's memory: like
+            # the timeout path, keep whatever was already captured and say
+            # what to do instead.
+            rc = MEM_KILL_EXIT
+            err_cap.feed((MEM_KILL_MSG % tool).encode())
     except subprocess.TimeoutExpired:
         proc.kill()
         rc = proc.wait()
         rc = 124
         err_cap.feed(f"broker-server: {tool} timed out after {EXEC_TIMEOUT}s\n".encode())
+    finally:
+        _unregister_child(entry)
     for t in threads:
         t.join(timeout=10)
     out, out_dropped = out_cap.result()
@@ -217,6 +387,7 @@ class StdioRelay(threading.Thread):
         self._send(conn, channel, b"")
 
     def run(self):
+        self.entry = _register_child(self.proc)
         conn, _ = self.server.accept()
         self.server.close()
         # A lost connection kills the process (today's rule), so the threads
@@ -257,6 +428,11 @@ class StdioRelay(threading.Thread):
             # can win the race and the client can close before the EOF frames.
             for t in pumps[:2]:
                 t.join()
+            _unregister_child(self.entry)
+            if self.entry["killed"].is_set():
+                # The watchdog killed this tool for the container's memory:
+                # the client gets the reason on stderr, like an exec caller.
+                self._send(conn, 2, (MEM_KILL_MSG % self.proc.args[0]).encode())
             # The exit frame's payload is the 4 byte exit code (channel 3).
             conn.sendall(bytes([3]) + (4).to_bytes(4, "big") + rc.to_bytes(4, "big"))
         except OSError:
@@ -299,6 +475,7 @@ def spawn_tool(tool):
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         bufsize=0,  # raw pipes: os.read forwards each chunk as it arrives
+        start_new_session=True,  # own process group for the memory watchdog
     )
     relay = StdioRelay(proc)
     relay.start()

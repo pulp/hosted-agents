@@ -571,3 +571,129 @@ class CappedTest(unittest.TestCase):
         self.assertEqual(out[:50], data[:50])
         self.assertEqual(out[-50:], data[-50:])
         self.assertIn(b"truncated at 100 bytes, 1 middle bytes dropped", out)
+
+
+class MemoryWatchdogTest(unittest.TestCase):
+    """The container memory watchdog (the 2026-12-27 PulpBot OOM, round two:
+    aws logs filter-log-events collects every page in its own memory before
+    printing, so a 24h read grew the 512 MiB sidecar past its limit before the
+    output cap saw a byte). The watchdog reads the container's cgroup v2
+    memory (anon against memory.max) while children run and kills the process
+    group of the biggest one over 75% of the limit: that call exits 75 with a
+    message saying what to do, the broker and the other calls go on, and a
+    child under the line, a broker with no limit, or one whose cgroup can't be
+    read is left alone. The cgroup paths are module globals, so these tests
+    point them at plain files and move the reading by rewriting them."""
+
+    HOG = ("import time; a = b'x' * (100 * 1024 * 1024); "
+           "time.sleep(60)")
+
+    def setUp(self):
+        self.server = ServerThread(tools=("python3", "sleep"))
+        self.server.start()
+        fd_stat, self.stat_path = tempfile.mkstemp(suffix=".stat")
+        fd_max, self.max_path = tempfile.mkstemp(suffix=".max")
+        os.close(fd_stat)
+        os.close(fd_max)
+        server_mod.MEMORY_STAT = self.stat_path
+        server_mod.MEMORY_MAX = self.max_path
+        server_mod._warned.clear()
+        self.set_memory(0, 1000)
+
+    def tearDown(self):
+        self.server.stop()
+        os.unlink(self.stat_path)
+        os.unlink(self.max_path)
+        server_mod.MEMORY_STAT = os.path.join(server_mod.CGROUP_DIR, "memory.stat")
+        server_mod.MEMORY_MAX = os.path.join(server_mod.CGROUP_DIR, "memory.max")
+        server_mod._warned.clear()
+
+    def set_memory(self, anon, limit):
+        """Point the fake cgroup files at a container using anon of limit."""
+        with open(self.stat_path, "w") as f:
+            f.write(f"file 0\nanon {anon}\npid 1\n")
+        with open(self.max_path, "w") as f:
+            f.write(f"{limit}\n")
+
+    def call(self, tool, argv):
+        body = json.dumps({"tool": tool, "argv": argv, "stdin": ""}).encode()
+        req = urllib.request.Request(
+            f"http://127.0.0.1:{self.server.port}/exec", data=body,
+            headers={"Content-Type": "application/json"})
+        with urllib.request.urlopen(req, timeout=120) as resp:
+            return json.loads(resp.read())
+
+    def test_over_threshold_child_killed_other_call_unharmed(self):
+        # The case the watchdog exists for: two children run at once, the
+        # container crosses 75% of its limit, and the big one is killed with
+        # 75 and the message while the small one finishes normally, proving
+        # the broker itself kept serving.
+        self.set_memory(100, 1000)
+        results = {}
+
+        def run(name, tool, argv):
+            results[name] = self.call(tool, argv)
+
+        hog = threading.Thread(target=run, args=("hog", "python3", ["-c", self.HOG]))
+        small = threading.Thread(target=run, args=("small", "sleep", ["3"]))
+        hog.start()
+        small.start()
+        time.sleep(1.0)  # both are registered and the hog holds its memory
+        self.set_memory(900, 1000)  # now the container is over the line
+        deadline = time.time() + 15
+        while not any(k.startswith("killed-") for k in server_mod._warned):
+            self.assertLess(time.time(), deadline, "the watchdog never killed the hog")
+            time.sleep(0.02)
+        # The kill brings the container back under the line (the fake cgroup
+        # does not move on its own, so drop the reading before the next tick
+        # kills the small call too).
+        self.set_memory(100, 1000)
+        hog.join(timeout=60)
+        small.join(timeout=60)
+        self.assertFalse(hog.is_alive(), "the hog call never returned")
+        self.assertFalse(small.is_alive(), "the small call never returned")
+        self.assertEqual(results["small"]["exit"], 0,
+                         "a call under the line must not be harmed by another's kill")
+        self.assertEqual(results["hog"]["exit"], 75)
+        err = base64.b64decode(results["hog"]["stderr"]).decode()
+        self.assertIn("stopped for using too much memory", err)
+        self.assertIn("shorter time range", err)
+        self.assertIn("--max-items", err)
+        self.assertTrue(any(k.startswith("killed-") for k in server_mod._warned),
+                        "the watchdog must log the kill it made")
+
+    def test_child_under_threshold_left_alone(self):
+        # Under 75% of the limit nothing is killed, even by a child that
+        # itself holds plenty of memory: the exit code stays the child's own.
+        self.set_memory(700, 1000)  # 70%: just under the line
+        r = self.call("python3", ["-c",
+                     "import sys, time; a = b'x' * (50 * 1024 * 1024); "
+                     "time.sleep(1); sys.exit(42)"])
+        self.assertEqual(r["exit"], 42)
+        err = base64.b64decode(r["stderr"]).decode()
+        self.assertNotIn("stopped for using too much memory", err)
+        self.assertFalse(any(k.startswith("killed-") for k in server_mod._warned))
+
+    def test_unreadable_cgroup_logged_once_and_check_idle(self):
+        # A broker whose cgroup files can't be read logs that once and carries
+        # on without the check: children run to their own exit codes.
+        server_mod.MEMORY_STAT = os.path.join(self.stat_path, "missing")
+        r = self.call("sleep", ["1"])
+        self.assertEqual(r["exit"], 0)
+        self.assertEqual(server_mod._warned.get("cgroup-unreadable", 0), 1,
+                         "the unreadable cgroup must be logged exactly once")
+        r = self.call("sleep", ["1"])
+        self.assertEqual(r["exit"], 0)
+        self.assertEqual(server_mod._warned.get("cgroup-unreadable", 0), 1,
+                         "the second call must not log it again")
+        self.assertFalse(any(k.startswith("killed-") for k in server_mod._warned))
+
+    def test_no_limit_means_no_kills(self):
+        # memory.max "max" (no limit set) leaves every child alone.
+        with open(self.max_path, "w") as f:
+            f.write("max\n")
+        r = self.call("python3", ["-c",
+                     "import sys, time; a = b'x' * (50 * 1024 * 1024); "
+                     "time.sleep(1); sys.exit(7)"])
+        self.assertEqual(r["exit"], 7)
+        self.assertFalse(any(k.startswith("killed-") for k in server_mod._warned))
