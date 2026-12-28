@@ -16,7 +16,7 @@
 # DM tokens in /run/agent-session (mode 600, #1592), so a secret never lands on the
 # persistent state volume the transcripts sidecar mounts. Bump the tag and digest below
 # deliberately.
-FROM ghcr.io/pulp/buzz-agent-base:v0.3.11@sha256:b89c58e103ac4eee839aaaf28cd7e486624f821bfbcc3172dd391da813c77628
+FROM ghcr.io/pulp/buzz-agent-base:v0.3.12@sha256:a8e3f2d415522014129070a21c24d309119ff008f0bd1bd243cb0436767252e4
 LABEL org.opencontainers.image.source=https://github.com/pulp/hosted-agents
 USER root
 
