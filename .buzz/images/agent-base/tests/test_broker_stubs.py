@@ -413,13 +413,25 @@ class ForwardingTest(unittest.TestCase):
             env = dict(os.environ, PATH=ALCOVE_BIN + ":" + os.environ["PATH"],
                        BROKER_MODE="1", GH_TOKEN="x",
                        GH_BODY_GUARD_GH=fake_gh)
+            # The wipe shapes reach the body guard through the stdin
+            # route it still allows: inline --body is refused outright
+            # by gh-file-args now (staff ccc4ce14, 2026-12-28).
+            for body in ("", "y" * 299):
+                p = subprocess.run(
+                    [stub, "issue", "edit", "2", "-R", "alcove-ai/alcove-goals",
+                     "--body-file", "-"],
+                    capture_output=True, text=True, env=env, input=body)
+                self.assertEqual(p.returncode, 2, f"{body!r}: must refuse")
+                self.assertIn("c79337cc", p.stderr, f"{body!r}: the refusal names the decision")
+            # The inline shape never reaches the guard: the refusal is
+            # the posting one, naming the stdin form and its decision.
             for extra in (["--body", ""], ["--body", "y" * 299]):
                 p = subprocess.run(
                     [stub, "issue", "edit", "2", "-R", "alcove-ai/alcove-goals",
                      *extra],
                     capture_output=True, text=True, env=env, input="")
                 self.assertEqual(p.returncode, 2, f"{extra}: must refuse")
-                self.assertIn("c79337cc", p.stderr, f"{extra}: the refusal names the decision")
+                self.assertIn("ccc4ce14", p.stderr, f"{extra}: the refusal names the decision")
             # --body-shrink-intended passes the allowlist, so the guard
             # sees it (this run stops at the body guard's own fetch fake:
             # the stub would exec the real gh next, which CI has no
@@ -428,8 +440,8 @@ class ForwardingTest(unittest.TestCase):
             p = subprocess.run(
                 ["python3", os.path.join(ALCOVE_BIN, "gh-file-args"), "broker",
                  "issue", "edit", "2", "-R", "alcove-ai/alcove-goals",
-                 "--body-shrink-intended", "--body", "y"],
-                capture_output=True, text=True, input="")
+                 "--body-shrink-intended", "--body-file", "-"],
+                capture_output=True, text=True, input="y")
             self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
             self.assertIn("--body-shrink-intended", p.stdout)
             p = subprocess.run(
@@ -1868,6 +1880,14 @@ for route in manifest["routes"]:
     if opts.get("record"):
         with open(os.path.join(data, opts["record"]), "a") as f:
             f.write(joined + "\\n")
+            # The body rides on stdin now (--body-file -, staff
+            # ccc4ce14, 2026-12-28), so the record captures it too.
+            try:
+                bi = args.index("--body-file")
+            except ValueError:
+                bi = None
+            if bi is not None and bi + 1 < len(args) and args[bi + 1] == "-":
+                f.write(sys.stdin.read())
         print("{}")
         sys.exit(0)
     try:
