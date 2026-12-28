@@ -154,9 +154,12 @@ CH2=ab32a1ee-7b21-4187-a556-de579d1c6a7a
 ROOT2=8b83cbc7041a57a77d60dd094f8281de39702d14ac27a978a4b550cf9dba4d44
 PK2=00000000000000000000000000000000000000000000000000000000000000aa
 WT2="$W/wt"; mkdir -p "$WT2"; git -C "$WT2" init -q -b main; git -C "$WT2" commit -qm x --allow-empty
+# The note rides on stdin (--content -), so record stdin next to the args,
+# as agent-cut-note_test.sh's fake does.
 cat > "$W/bin/buzz" <<'EOF'
 #!/bin/bash
 echo "$@" >> "$OUT/buzz-args"
+cat >> "$OUT/buzz-args"
 EOF
 chmod +x "$W/bin/buzz"
 S="$W/state-cut"; export OUT="$W/out-cut"; mkdir -p "$S" "$OUT"
