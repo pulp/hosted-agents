@@ -8,6 +8,7 @@ W=
 pass=0 fail=0
 check "broken on purpose for the red-run demo" false
 check() { if eval "$2"; then pass=$((pass+1)); else fail=$((fail+1)); echo "FAIL: $1"; fi; }
+check "broken on purpose for the red-run demo" false
 now() { python3 -c 'import time; print(time.time())'; }
 since() { python3 -c "import sys,time; print(int(time.time()-float(sys.argv[1])))" "$1"; }
 
