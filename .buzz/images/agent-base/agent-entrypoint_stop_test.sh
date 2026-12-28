@@ -170,6 +170,9 @@ AGENT_PUBKEY="$PK2" AGENT_DISPLAY_NAME=T \
 AGENT_STOP_IDLE_SECONDS=2 AGENT_STOP_HOLD_SECONDS=5 agent-entrypoint > "$OUT/log" 2>&1 &
 pid=$!
 sleep 3; kill -TERM $pid; wait $pid; RC=$?
+runlog="$S/entrypoint-runs.log"
+check "the run log records the start" 'grep -Eq "^[0-9T:Z-]+ [^ ]+ t start pid=[0-9]+ image=test def=" "$runlog"'
+check "the run log records the exit with the signal" 'grep -Eq "^[0-9T:Z-]+ [^ ]+ t exit signal=yes acp_rc=" "$runlog"'
 check "a cut thread turn is recorded for resume" '[ -s "$S/restart/cut-turns/"*.json ]'
 rec=$(cat "$S"/restart/cut-turns/*.json 2>/dev/null)
 check "the record carries channel, root, worktree and branch" \
@@ -227,6 +230,15 @@ check "the hold counts from the signal, not from after a slow fetch (got SIGTERM
 DIE=6 run 0 60
 check "a buzz-acp that dies during the hold ends it (entrypoint done ${ENDED}s after SIGTERM)" '[ $ENDED -le 8 ]'
 check "no replay floor written after buzz-acp died" '[ ! -s "$W/state-0-60/restart/stopping-at" ]'
+
+# buzz-acp exits on its own, no SIGTERM anywhere: the entrypoint exits with its
+# code and the run log says signal=no with that code.
+S="$W/state-ownexit"; export OUT="$W/out-ownexit"; mkdir -p "$S" "$OUT"
+AGENT_SLUG=t AGENT_DEFINITION_REPO="file://$R" AGENT_DEFINITION_REF=main AGENT_REVISION=test AGENT_STATE_DIR="$S" AGENT_SECRET_DIR="$W/sec" BUZZ_ACP_BIN=fake-acp TURN=10 DIE=2 AGENT_STOP_IDLE_SECONDS=2 AGENT_STOP_HOLD_SECONDS=5 agent-entrypoint > "$OUT/log" 2>&1 &
+pid=$!
+wait $pid; RC=$?
+check "the entrypoint exits with buzz-acp's own code (exit $RC)" '[ $RC -eq 101 ]'
+check "the run log records a buzz-acp exit without a signal" 'grep -q " exit signal=no acp_rc=101" "$S/entrypoint-runs.log"'
 
 # A buzz-acp that ignores SIGTERM must not hold the container until the kubelet
 # kills it at the grace period (the 2026-12-23 roll did): the stop path bounds

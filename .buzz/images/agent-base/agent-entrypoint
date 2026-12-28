@@ -7,6 +7,15 @@
 set -uo pipefail
 : "${AGENT_SLUG:?}" "${AGENT_DEFINITION_REPO:?}" "${AGENT_DEFINITION_REF:=main}" "${AGENT_REVISION:?}"
 export STATE=${AGENT_STATE_DIR:-/state}
+# One line per start and per exit on the state volume, so a restart can be read
+# back afterwards (alcove-dev restarted twice on 2026-12-28 and nothing on its
+# volume could say how it ended). Never fails the entrypoint: a volume that
+# cannot be written is logged on stdout, not fatal.
+RUN_LOG=${AGENT_RUN_LOG:-$STATE/entrypoint-runs.log}
+run_log() {
+  printf '%s %s %s %s\n' "$(date -u +%FT%TZ)" "$(hostname 2>/dev/null)" "$AGENT_SLUG" "$*" >> "$RUN_LOG" 2>/dev/null \
+    || echo "agent-entrypoint: could not append to $RUN_LOG"
+}
 export CLAUDE_CONFIG_DIR=${CLAUDE_CONFIG_DIR:-$STATE/claude}
 export AGENT_WORKDIR=${AGENT_WORKDIR:-$STATE/work}
 export HOME=${HOME:-/home/agent}
@@ -64,7 +73,7 @@ SESSION_DIR=${AGENT_SESSION_DIR:-/run/agent-session}
 SEC=${AGENT_SECRET_DIR:-/run/secrets/agent}
 if [ -s "$SEC/nsec" ]; then export BUZZ_PRIVATE_KEY="$(cat "$SEC/nsec")"
 elif [ -n "${BUZZ_PRIVATE_KEY:-}" ]; then :
-else echo "agent-entrypoint: $SEC/nsec missing and BUZZ_PRIVATE_KEY unset"; exit 1
+else echo "agent-entrypoint: $SEC/nsec missing and BUZZ_PRIVATE_KEY unset"; run_log "exit reason=no-key"; exit 1
 fi
 # The owner tag is public. The definition's auth-tag file wins when present, so
 # an ownership change is a git push; the Vault copy is the fallback.
@@ -149,10 +158,11 @@ publish_profile() {
   timeout 20 buzz "${args[@]}" >/dev/null 2>&1 && echo "agent-entrypoint: profile published as $AGENT_DISPLAY_NAME" || echo "agent-entrypoint: profile not published; carrying on"
 }
 
-fetch_definition || { echo "agent-entrypoint: could not fetch $AGENT_DEFINITION_REPO@$AGENT_DEFINITION_REF"; exit 1; }
-install_definition || exit 1
+fetch_definition || { echo "agent-entrypoint: could not fetch $AGENT_DEFINITION_REPO@$AGENT_DEFINITION_REF"; run_log "exit reason=fetch-definition"; exit 1; }
+install_definition || { run_log "exit reason=install-definition"; exit 1; }
 publish_profile
 echo "agent-entrypoint: $AGENT_SLUG on image $AGENT_REVISION, definition commit $AGENT_DEFINITION_COMMIT"
+run_log "start pid=$$ image=$AGENT_REVISION def=$AGENT_DEFINITION_COMMIT"
 
 signalled=0; child=""
 # The pod's SIGTERM is not passed straight on: buzz-acp gives an in flight turn
@@ -369,17 +379,20 @@ while :; do
     # as the restart path does. 22s preStop + 3500s hold + 30s here + 30s note
     # still fits the deployments' 3600s grace.
     kill -0 "$child" 2>/dev/null && drain_child "${AGENT_TERM_DRAIN_SECONDS:-30}"
+    wait "$child" 2>/dev/null; acp_rc=$?
     flush_reader
     note_cut_turns
+    run_log "exit signal=yes acp_rc=$acp_rc"
     exit 0
   fi
   wait "$child" 2>/dev/null; rc=$?
   flush_reader
   note_cut_turns
-  [ $signalled -eq 1 ] && exit 0
+  [ $signalled -eq 1 ] && { run_log "exit signal=yes acp_rc=$rc"; exit 0; }
   if [ $restart -eq 1 ]; then
     if install_definition; then publish_profile; else echo "agent-entrypoint: install failed; keeping the old definition and retrying later"; fi
     continue
   fi
+  run_log "exit signal=no acp_rc=$rc"
   echo "agent-entrypoint: buzz-acp exited $rc"; exit $rc
 done
