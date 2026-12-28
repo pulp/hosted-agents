@@ -40,9 +40,13 @@ GIT_AUTHOR_NAME=t GIT_AUTHOR_EMAIL=t@example.com GIT_COMMITTER_NAME=t GIT_COMMIT
 printf '%s\n' '{"type":"junk"}' "{\"system\":\"Thread root: $ROOT\"}" "{\"cwd\":\"$WT\"}" \
   > "$W/cfg/projects/-chan/s.jsonl"
 
-# An open thread turn posts to its thread, reply-to the full root id.
+# An open thread turn posts to its thread, reply-to the full root id. The
+# session-close lines the entrypoint now also copies in are ignored.
 printf '%s\n' \
   "turn starting for channel $CH (thread:${ROOT:0:8})" \
+  "INFO buzz_acp: idle session reaper closed stale thread sessions" \
+  "INFO pool::session: idle session reaped — closing provider session" \
+  "INFO pool::session: session/close ok — provider session freed" \
   > "$W/turns.log"
 : > "$OUT/args"
 agent-cut-note "$W/turns.log" "$W/cfg" > "$OUT/log" 2>&1; RC=$?
@@ -61,6 +65,7 @@ check "exit 0" '[ $RC -eq 0 ]'
 rm -rf "$AGENT_RESTART_DIR/cut-turns"
 printf '%s\n' \
   "turn starting for channel $CH (thread:${ROOT:0:8})" \
+  "INFO pool::session: session/close failed (boom) — provider session stays open; harness state is unaffected" \
   "INFO pool::prompt: turn complete for channel $CH (thread:${ROOT:0:8}): end_turn" \
   > "$W/turns.log"
 : > "$OUT/args"

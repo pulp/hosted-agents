@@ -37,11 +37,18 @@ if [ "${1:-}" = run ]; then shift; [ "${1:-}" = --task ] && shift; jq -r '.promp
 if [ -n "${IGNORE_TERM:-}" ]; then trap '' TERM; else trap 'date +%s > "$OUT/term-at"; exit 0' TERM; fi
 mkdir -p "$CLAUDE_CONFIG_DIR/projects/-w"
 # Like buzz-acp, the turn lines come only when RUST_LOG enables pool::prompt
-# (its default filter is buzz_acp=info alone).
+# and the session lines only when it enables pool::session (its default filter
+# is buzz_acp=info alone).
 turnlog() { case ",${RUST_LOG:-}," in *,pool::prompt=info,*|*,pool::prompt=debug,*|*,pool::prompt,*) echo "INFO pool::prompt: $1";; esac; }
+sesslog() { case ",${RUST_LOG:-}," in *,pool::session=info,*|*,pool::session=debug,*|*,pool::session,*) echo "INFO pool::session: $1";; esac; }
 # LABEL names the turn the way buzz-acp does for channel threads; the default
 # keeps the old plain label the earlier runs grep for.
 turnlog "turn starting for ${LABEL:-channel t}"
+# The reaper summary logs under buzz_acp (shown by the default filter), the
+# per-session lines under pool::session, as sprig-rh does.
+echo "INFO buzz_acp: idle session reaper closed stale thread sessions"
+sesslog "idle session reaped — closing provider session"
+sesslog "session/close ok — provider session freed"
 # A transcript that records where the session works and quotes the thread
 # root, as a real one does, so agent-cut-note can recover both. Written up
 # front: a TURN of 0 never ends its loop.
@@ -84,6 +91,18 @@ run 8 60      # a turn still writing for about 5s after the pod's SIGTERM
 check "SIGTERM waits for the turn to go quiet (got it after ${GOT}s)" '[ $GOT -ge 6 ] && [ $GOT -le 10 ]'
 check "replay floor is when SIGTERM was passed on (${FLOOR}s)" '[ $FLOOR -ge 6 ] && [ $FLOOR -le $GOT ]'
 check "entrypoint exits 0 (exit $RC)" '[ $RC = 0 ]'
+# The reaper and session/close lines must reach both the pod log and the turn
+# log, so an agent can read its own close evidence without pod log access.
+check "the reaper summary reaches the turn log" 'grep -q "idle session reaper closed stale thread sessions" "$W/state-8-60/turns.log"'
+check "the reaped and close lines reach the turn log" \
+  'grep -q "idle session reaped — closing provider session" "$W/state-8-60/turns.log" && grep -q "session/close ok — provider session freed" "$W/state-8-60/turns.log"'
+check "the session lines reach the pod log" 'grep -q "session/close ok — provider session freed" "$W/out-8-60/log"'
+# A preset RUST_LOG keeps what it holds and gains pool::prompt and pool::session.
+export RUST_LOG="buzz_acp=debug"
+run 2 60
+unset RUST_LOG
+check "a preset RUST_LOG gains pool::prompt and pool::session" \
+  'grep -q "INFO pool::prompt: turn starting for channel t" "$W/out-2-60/log" && grep -q "INFO pool::session: session/close ok — provider session freed" "$W/out-2-60/log"'
 
 run 1 60      # already idle when the pod's SIGTERM arrives
 check "an idle agent gets SIGTERM at once (after ${GOT}s)" '[ $GOT -ge 0 ] && [ $GOT -le 3 ]'
