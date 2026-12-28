@@ -186,7 +186,9 @@ TURN_LOG=$STATE/turns.log
 # filter (buzz_acp=info) hides both, so enable them alongside whatever
 # RUST_LOG holds. Without pool::session the pod log shows no reaper lines
 # even when the reaper fires, which left the session-close rollout with no
-# evidence to read.
+# evidence to read. The reader below also copies the session lines into
+# TURN_LOG, so each agent can read its own close evidence there and nobody
+# needs pod log access for it.
 case ",${RUST_LOG:-}," in
   *,pool::prompt*) ;;
   ,,) export RUST_LOG="buzz_acp=info,pool::prompt=info" ;;
@@ -217,6 +219,12 @@ start_acp() {
         printf '%s\n' "$l"
         case $l in
           *"turn starting for "*|*"turn complete for "*|*"turn cancelled for "*|*"turn refused for "*|*"turn hit "*" for "*)
+            printf '%s\n' "$l" >> "$TURN_LOG" ;;
+          # The reaper summary is logged under buzz_acp, the close lines under
+          # pool::session; both land in TURN_LOG so the stop path and the agent
+          # itself can read them without the pod log. agent-stop-hold and
+          # agent-cut-note match only "turn ... for" lines, so these are inert to them.
+          *"idle session reaper"*|*"idle session reaped"*|*"session/close"*)
             printf '%s\n' "$l" >> "$TURN_LOG" ;;
         esac
       done

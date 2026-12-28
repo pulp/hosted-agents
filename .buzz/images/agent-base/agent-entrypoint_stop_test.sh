@@ -219,6 +219,73 @@ ENDED=$(( $(date +%s) - sent ))
 check "a TERM-ignoring buzz-acp is killed by the stop path (entrypoint done ${ENDED}s after SIGTERM)" '[ $RC -eq 0 ] && [ $ENDED -le 15 ]'
 check "the forced kill is logged" 'grep -q "did not stop in 3s; killing" "$OUT/log"'
 
+# RUST_LOG gains pool::prompt and pool::session when they are missing (unset,
+# or set by a deployment), and a filter that already has pool::session keeps
+# exactly one. The probe buzz-acp records the filter it ran under and logs one
+# reaper summary (buzz_acp target, always shown) plus one reaped and one
+# session/close line (pool::session target, shown only under that filter), the
+# way buzz-acp does, so the same run also checks the reader copies all three
+# into turns.log.
+cat > "$W/bin/probe-acp" <<'EOF'
+#!/bin/bash
+printf '%s\n' "${RUST_LOG:-}" > "$OUT/rustlog"
+echo "INFO buzz_acp: idle session reaper closed stale thread sessions"
+case ",${RUST_LOG:-}," in *,pool::session=info,*|*,pool::session=debug,*|*,pool::session,*)
+  echo "INFO pool::session: idle session reaped thread=abc12345 (idle 14400s)"
+  echo "INFO pool::session: session/close ok thread=abc12345";; esac
+exit 0
+EOF
+chmod +x "$W/bin/probe-acp"
+probe_run() {
+  local name=$1; shift
+  local S="$W/state-$name"; export OUT="$W/out-$name"; mkdir -p "$S" "$OUT"
+  env "$@" AGENT_SLUG=t AGENT_DEFINITION_REPO="file://$R" \
+    AGENT_DEFINITION_REF=main AGENT_REVISION=test AGENT_STATE_DIR="$S" \
+    AGENT_SECRET_DIR="$W/sec" BUZZ_ACP_BIN=probe-acp \
+    AGENT_STOP_IDLE_SECONDS=2 agent-entrypoint > "$OUT/log" 2>&1
+}
+probe_run rust-unset -u RUST_LOG
+check "unset RUST_LOG gains pool::prompt then pool::session" \
+  '[ "$(cat "$W/out-rust-unset/rustlog")" = "buzz_acp=info,pool::prompt=info,pool::session=info" ]'
+check "the reaper summary, reaped and session/close lines reach turns.log" \
+  'grep -q "idle session reaper closed stale thread sessions" "$W/state-rust-unset/turns.log" && grep -q "idle session reaped thread=abc12345" "$W/state-rust-unset/turns.log" && grep -q "session/close ok thread=abc12345" "$W/state-rust-unset/turns.log"'
+probe_run rust-deploy RUST_LOG=warn
+check "a deployment's RUST_LOG keeps its own targets and gains both" \
+  '[ "$(cat "$W/out-rust-deploy/rustlog")" = "warn,pool::prompt=info,pool::session=info" ]'
+probe_run rust-session RUST_LOG=buzz_acp=info,pool::session=info
+check "a filter already carrying pool::session is not doubled" \
+  '[ "$(grep -o "pool::session" "$W/out-rust-session/rustlog" | wc -l)" = 1 ]'
+
+# The session lines between the turn lines change nothing for the hold and
+# the cut note: a turn still open with them interleaved is held and noted, a
+# completed one is neither.
+S="$W/state-interleave"; export OUT="$W/out-interleave"; mkdir -p "$S" "$OUT"
+{ echo "INFO buzz_acp: idle session reaper closed stale thread sessions"
+  echo "INFO pool::session: session/close ok thread=abc12345"
+  echo "turn starting for channel t"
+  echo "INFO pool::session: idle session reaped thread=def67890 (idle 14400s)"
+  echo "INFO pool::session: session/close ok thread=def67890"
+  echo "turn complete for channel t: end_turn"; } > "$S/turns-closed.log"
+{ echo "turn starting for channel t"
+  echo "INFO pool::session: idle session reaped thread=abc12345 (idle 14400s)"
+  echo "INFO pool::session: session/close ok thread=abc12345"; } > "$S/turns-open.log"
+start=$(date +%s)
+agent-stop-hold "$S" 1 3 "$S/turns-closed.log" > "$OUT/hold-closed" 2>&1
+closed_in=$(( $(date +%s) - start ))
+check "a completed turn with session lines between is idle at once (${closed_in}s)" \
+  '[ $closed_in -le 3 ] && grep -q "agent-stop-hold: idle" "$OUT/hold-closed"'
+start=$(date +%s)
+agent-stop-hold "$S" 1 3 "$S/turns-open.log" > "$OUT/hold-open" 2>&1
+open_in=$(( $(date +%s) - start ))
+check "an open turn with session lines between still holds to the cap (${open_in}s)" \
+  '[ $open_in -ge 3 ] && grep -q "agent-stop-hold: still busy after 3s (1 turn(s) with no end line)" "$OUT/hold-open"'
+agent-cut-note "$S/turns-open.log" "$S" > "$OUT/cut-open" 2>&1
+check "agent-cut-note still sees the open turn, not the session lines" \
+  'grep -q "agent-cut-note: open turn .channel t. has no channel; not posting" "$OUT/cut-open"'
+agent-cut-note "$S/turns-closed.log" "$S" > "$OUT/cut-closed" 2>&1
+check "agent-cut-note posts nothing for a completed turn with session lines" \
+  '! grep -q "open turn" "$OUT/cut-closed"'
+
 # A hung relay post in agent-cut-note (the sidecars were already gone on the
 # 2026-12-23 roll, and the note held the container the full grace period) is
 # cut off by the entrypoint's own cap, so the container still stops on time.
