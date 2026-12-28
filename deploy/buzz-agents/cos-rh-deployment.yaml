@@ -51,7 +51,7 @@ spec:
       # no credential Secret (leak-proofing, staff 05d32ac1): its GitHub access
       # is only this broker.
       - name: broker
-        image: ghcr.io/pulp/buzz-agent-cos-rh@sha256:4036157a6458c3002b50f295de9fd4c823dc7d023f00b5f42871f76cf34db143  # v0.2.13 (base v0.3.11: broker output cap and memory watchdog), registry digest
+        image: ghcr.io/pulp/buzz-agent-cos-rh@sha256:740bd18ffad64768e7ea9d1ccd33f3284171b26b6bd4cd578331b85965f16c5f  # v0.2.14 (base v0.3.14: PR 332 entrypoint fixes, PR 270 json pin, broker output cap), registry digest
         imagePullPolicy: IfNotPresent
         command:
         - /usr/local/bin/broker-start
@@ -170,7 +170,7 @@ spec:
         # buzz-agent-cos-rh-v0.2.4 (base v0.3.4, the broker reach fixes),
         # pinned by registry digest like the other agents. Ends cos-tick's
         # 404 on promises.md: v0.2.2 predates the move to pulp/hosted-agents.
-        image: ghcr.io/pulp/buzz-agent-cos-rh@sha256:4036157a6458c3002b50f295de9fd4c823dc7d023f00b5f42871f76cf34db143  # v0.2.13 (base v0.3.11: broker output cap and memory watchdog), registry digest
+        image: ghcr.io/pulp/buzz-agent-cos-rh@sha256:740bd18ffad64768e7ea9d1ccd33f3284171b26b6bd4cd578331b85965f16c5f  # v0.2.14 (base v0.3.14: PR 332 entrypoint fixes, PR 270 json pin, broker output cap), registry digest
         imagePullPolicy: IfNotPresent
         securityContext:
           allowPrivilegeEscalation: false
@@ -181,7 +181,7 @@ spec:
         - name: AGENT_SLUG
           value: cos-rh
         - name: AGENT_REVISION
-          value: v0.2.13
+          value: v0.2.14
         - name: AGENT_DEFINITION_REPO
           value: https://github.com/pulp/hosted-agents.git
         - name: AGENT_DEFINITION_REF
