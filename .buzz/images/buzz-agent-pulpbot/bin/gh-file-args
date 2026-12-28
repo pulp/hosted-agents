@@ -578,20 +578,23 @@ class Rewriter:
                 "wrapper runs, so `...` and $(...) in it execute as commands "
                 "(staff ccc4ce14, 2026-12-28). glab has no file-reading flag "
                 "here; pass the body as JSON on stdin with the api form "
-                "instead, e.g. for an app-interface MR:\n"
+                "instead. Our agents always work from a fork, so the "
+                "example is the fork case (staff 91e76498, 2026-12-28):\n"
                 "  printf '%s' '{\"title\": \"MR title\", \"source_branch\": "
                 "\"mybranch\", \"target_branch\": \"master\", "
                 "\"target_project_id\": 123, \"description\": \"MR body\"}' \\\n"
-                "    | glab api projects/service%2Fapp-interface/"
+                "    | glab api projects/<your fork, URL-encoded>/"
                 "merge_requests --method POST --input - \\\n"
                 "        --header 'Content-Type: application/json'\n"
-                "(glab api --input sends no Content-Type and GitLab does not "
-                "read a JSON body without one, so the --header is part of "
-                "the form; this wrapper passes it through untouched. An MR "
-                "needs source_branch and target_branch, plus "
-                "target_project_id (the target project's numeric id) when "
-                "created from a fork. The project path is URL-encoded: "
-                "service/app-interface becomes service%2Fapp-interface)")
+                "(from a fork the POST goes on the fork's own path and "
+                "target_project_id names the upstream project's numeric id; "
+                "without a fork the path is the project itself and "
+                "target_project_id goes away. glab api --input sends no "
+                "Content-Type and GitLab does not read a JSON body without "
+                "one, so the --header is part of the form; this wrapper "
+                "passes it through untouched. The project path is "
+                "URL-encoded: service/app-interface becomes "
+                "service%2Fapp-interface)")
         file_flag = {"--body": "--body-file", "--notes": "--notes-file",
                      "-b": "--body-file"}[flag]
         refuse(
@@ -1008,11 +1011,14 @@ def self_test():
         # The refusal names the complete working form, and that form passes
         # both modes (review of PR 315): with --description/--message
         # refused, glab api --input - with the JSON on stdin is the one way
-        # to carry a body. glab api --input sends no Content-Type, so the
-        # form carries it as a --header, named with the MR fields GitLab
-        # requires (source_branch, target_branch, target_project_id from a
-        # fork), and the header flag and its value pass through untouched.
-        example = ["api", "projects/service%2Fapp-interface/merge_requests",
+        # to carry a body. The example is the fork case (staff 91e76498,
+        # 2026-12-28): the POST goes on the fork's own path with
+        # target_project_id naming the upstream project, because our agents
+        # always work from a fork and GitLab rejects an upstream-path POST
+        # whose source branch lives on the fork. glab api --input sends no
+        # Content-Type, so the form carries it as a --header, and the header
+        # flag and its value pass through untouched.
+        example = ["api", "projects/my-fork%2Fapp-interface/merge_requests",
                    "--method", "POST", "--input", "-", "--header",
                    "Content-Type: application/json"]
         try:
@@ -1020,11 +1026,13 @@ def self_test():
             bad += 1
             print("FAIL glab mr create -d: must refuse")
         except Refuse as e:
-            for needle in ("glab api projects/service%2Fapp-interface/"
+            for needle in ("glab api projects/<your fork, URL-encoded>/"
                            "merge_requests --method POST --input -",
                            "--header 'Content-Type: application/json'",
                            "source_branch", "target_branch",
-                           "target_project_id"):
+                           "target_project_id",
+                           "without a fork the path is the project itself "
+                           "and target_project_id goes away"):
                 if needle not in str(e):
                     bad += 1
                     print(f"FAIL glab refusal example misses {needle}: {e}")
@@ -1033,7 +1041,7 @@ def self_test():
         r = Rewriter(broker=True, tool="glab")
         r.captured = "/tmp/captured"
         got, _ = r.walk(list(example))
-        if got != ["api", "projects/service%2Fapp-interface/merge_requests",
+        if got != ["api", "projects/my-fork%2Fapp-interface/merge_requests",
                    "--method", "POST", "--input", "/tmp/captured", "--header",
                    "Content-Type: application/json"]:
             bad += 1
