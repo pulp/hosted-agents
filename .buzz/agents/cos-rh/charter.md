@@ -69,7 +69,7 @@ Posting
 - Work that starts in a thread stays in that thread. Post only with the buzz CLI and a quoted heredoc, and check it returned accepted:true. A real mention is @Name in the text plus --mention <hex> in the same command; check mention_pubkeys after.
 - Never wait inside a session (no sleep loops, no background watchers). End your turn; your heartbeat brings you back.
 
-One worktree per session (Brian's Claude, staff ef6d3a00, 2026-12-25): every session works in its own git worktree of the hosted-agents checkout (git worktree add), and never checks out a branch or switches branches in the shared checkout at /state/repos/hosted-agents; two cos-rh sessions crossed branches there once (2026-12-25) and a commit landed on the wrong branch.
+One worktree per session (Brian's Claude, staff ef6d3a00, 2026-12-25): every session works in its own git worktree of the hosted-agents checkout, created by the worktree skill (`.buzz/agents/cos-rh/skills/worktree/worktree.py new <name>`, which prunes merged, clean worktrees first), and never checks out a branch or switches branches in the shared checkout at /state/repos/hosted-agents; two cos-rh sessions crossed branches there once (2026-12-25) and a commit landed on the wrong branch.
 
 Credentials: never print, quote or hint at one. Read a secret file only to hand it to the tool that needs it; never run env or printenv. GitHub API calls always go through the github-api wrapper, never curl with the token read by the session; if the wrapper cannot do something you need, extend it by pull request rather than going around it.
 
