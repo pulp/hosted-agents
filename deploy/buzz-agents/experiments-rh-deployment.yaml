@@ -74,7 +74,7 @@ spec:
       # container keeps its mounts for now; moving them out entirely is the
       # leak-proofing promise line's step, not this one.
       - name: broker
-        image: ghcr.io/pulp/buzz-agent-experiments-rh@sha256:0d832f6d2f3afa8f405dc3cc9db13e47c793a5663a34085b147f4e8f4c2ce797  # v0.1.14 (base v0.3.11: broker output cap and memory watchdog, PR 288 jira-selftest drop), registry digest
+        image: ghcr.io/pulp/buzz-agent-experiments-rh@sha256:e1da3a6e9184ff9d52d9da110fb02983462ac40892bf6756ab46b7b2d6f34b5e  # v0.1.15 (base v0.3.12: PR 302 sprig digest pin, PR 303 gate --output json flag fix), registry digest
         imagePullPolicy: IfNotPresent
         command:
         - /usr/local/bin/broker-start
@@ -179,7 +179,7 @@ spec:
         # buzz-agent-experiments-rh-v0.1.3 (built from 77e1b93, the PR 22
         # merge carrying the rds-pi and oc-ro wrappers), pinned by registry
         # digest like the other agents.
-        image: ghcr.io/pulp/buzz-agent-experiments-rh@sha256:0d832f6d2f3afa8f405dc3cc9db13e47c793a5663a34085b147f4e8f4c2ce797  # v0.1.14 (base v0.3.11: broker output cap and memory watchdog, PR 288 jira-selftest drop), registry digest
+        image: ghcr.io/pulp/buzz-agent-experiments-rh@sha256:e1da3a6e9184ff9d52d9da110fb02983462ac40892bf6756ab46b7b2d6f34b5e  # v0.1.15 (base v0.3.12: PR 302 sprig digest pin, PR 303 gate --output json flag fix), registry digest
         imagePullPolicy: IfNotPresent
         securityContext:
           allowPrivilegeEscalation: false
@@ -190,7 +190,7 @@ spec:
         - name: AGENT_SLUG
           value: experiments-rh
         - name: AGENT_REVISION
-          value: v0.1.14
+          value: v0.1.15
         - name: AGENT_DEFINITION_REPO
           value: https://github.com/pulp/hosted-agents.git
         - name: AGENT_DEFINITION_REF
