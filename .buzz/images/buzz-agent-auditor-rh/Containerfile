@@ -24,7 +24,7 @@
 # longer needs the PRESTOP drain, and idle sessions can end on the
 # BUZZ_ACP_IDLE_SESSION_TTL the deployment sets. No apk pins here to recheck:
 # this Containerfile layers no Alpine packages.
-FROM ghcr.io/pulp/buzz-agent-base:v0.3.11@sha256:b89c58e103ac4eee839aaaf28cd7e486624f821bfbcc3172dd391da813c77628
+FROM ghcr.io/pulp/buzz-agent-base:v0.3.12@sha256:a8e3f2d415522014129070a21c24d309119ff008f0bd1bd243cb0436767252e4
 LABEL org.opencontainers.image.source=https://github.com/pulp/hosted-agents
 USER root
 # Tools onto PATH; config into /opt/agent. Root owned so the running agent (an
