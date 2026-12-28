@@ -137,6 +137,61 @@ class Exec(unittest.TestCase):
         self.assertEqual(p.returncode, 0)
         self.assertEqual(p.stdout.strip(), "real-buzz messages send --channel x --content -")
 
+    def test_stdin_form_forwards_stdin_to_real_binary(self):
+        # The empty check reads stdin before the exec, so the text must
+        # reach the real binary intact.
+        dir_ = tempfile.TemporaryDirectory()
+        try:
+            real = os.path.join(dir_.name, "real")
+            with open(real, "w") as f:
+                f.write("#!/bin/sh\ncat\n")
+            os.chmod(real, 0o755)
+            env = dict(os.environ, BUZZ_REAL_BIN=real)
+            p = subprocess.run(
+                [sys.executable, self.shim, "messages", "send",
+                 "--channel", "x", "--content", "-"],
+                capture_output=True, text=True, input="hello\nworld", env=env)
+            self.assertEqual(p.returncode, 0)
+            self.assertEqual(p.stdout, "hello\nworld")
+        finally:
+            dir_.cleanup()
+
+    def test_empty_stdin_refused(self):
+        # The 2026-12-28 staff posts: a stdin marker with nothing behind
+        # it must fail loudly, not post a blank message.
+        p = self.run_shim("messages", "send", "--channel", "x", "--content", "-",
+                          stdin="")
+        self.assertEqual(p.returncode, 2)
+        self.assertIn("empty or whitespace-only", p.stderr)
+
+    def test_whitespace_stdin_refused(self):
+        p = self.run_shim("messages", "send", "--channel", "x", "--content", "-",
+                          stdin="  \n\t\n")
+        self.assertEqual(p.returncode, 2)
+        self.assertIn("empty or whitespace-only", p.stderr)
+
+    def test_empty_stdin_attached_marker_refused(self):
+        p = self.run_shim("messages", "send", "--channel", "x", "--content=-",
+                          stdin="")
+        self.assertEqual(p.returncode, 2)
+        self.assertIn("empty or whitespace-only", p.stderr)
+
+    def test_empty_stdin_no_marker_passes_through(self):
+        # Reads never touch stdin: an empty stdin on a get is the real
+        # binary's business, not a lost message.
+        p = self.run_shim("messages", "get", "--channel", "x", stdin="")
+        self.assertEqual(p.returncode, 0)
+        self.assertEqual(p.stdout.strip(), "real-buzz messages get --channel x")
+
+    def test_empty_stdin_send_without_content_flag(self):
+        # --content with no value at all was left for the real CLI; the
+        # empty check must not pre-empt its own error shape.
+        p = self.run_shim("messages", "send", "--channel", "x", "--content",
+                          stdin="")
+        self.assertEqual(p.returncode, 0)
+        self.assertEqual(p.stdout.strip(),
+                         "real-buzz messages send --channel x --content")
+
 
 if __name__ == "__main__":
     unittest.main()

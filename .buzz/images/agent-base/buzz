@@ -28,9 +28,16 @@ callable as sprig, and a session that insists on quoting text can reach
 it. The point is that the accidental form fails loudly at the CLI the
 session actually types, with the right form in the error, instead of
 posting whatever the shell expanded.
+
+A stdin marker with nothing behind it is refused too (Brian's Claude,
+staff b3fa5a85, 2026-12-28, after two staff posts arrived blank): empty
+or whitespace-only text fails with an error instead of posting a blank
+message, so a lost message is noticed by the one who sends it. Reads
+never touch stdin; only a send whose text flag carries "-" does.
 """
 import os
 import sys
+import tempfile
 
 # The real binary (the shim shadows the buzz symlink the sprig image
 # installs). BUZZ_REAL_BIN exists for the self test, which points it at a
@@ -75,8 +82,27 @@ def offending(argv):
     return None
 
 
+def uses_stdin_marker(argv):
+    """True when a screened flag carries "-", so the text comes from
+    stdin and its emptiness is worth checking before anything is sent."""
+    i = 0
+    while i < len(argv):
+        a = argv[i]
+        if a in SCREEN:
+            if i + 1 < len(argv) and argv[i + 1] == "-":
+                return True
+            i += 2
+            continue
+        for prefix in SCREEN_EQ:
+            if a == prefix + "-":
+                return True
+        i += 1
+    return False
+
+
 def main():
-    hit = offending(sys.argv[1:])
+    argv = sys.argv[1:]
+    hit = offending(argv)
     if hit:
         flag, right = hit
         print(f"buzz: {flag} refuses its text as a command-line argument: a shell "
@@ -85,8 +111,26 @@ def main():
               f"Pass the text on stdin or from a file instead:\n  {right}",
               file=sys.stderr)
         return 2
+    # A stdin marker with nothing behind it posts a blank message (the
+    # 2026-12-28 staff posts): refuse instead, so the sender notices. The
+    # text is re-fed to the real binary from a temp file, because a read
+    # here has already consumed the original stdin.
+    if uses_stdin_marker(argv) and not sys.stdin.isatty():
+        data = sys.stdin.buffer.read()
+        if not data.strip():
+            print("buzz: stdin is empty or whitespace-only, so the message would "
+                  "have been sent blank. A send with nothing in it is almost "
+                  "always a lost message, not an intentional one; check that the "
+                  "heredoc or pipe actually carries the text, then send again.",
+                  file=sys.stderr)
+            return 2
+        tmp = tempfile.TemporaryFile()
+        tmp.write(data)
+        tmp.flush()
+        tmp.seek(0)
+        os.dup2(tmp.fileno(), 0)
     try:
-        os.execv(REAL_BIN, ["buzz"] + sys.argv[1:])
+        os.execv(REAL_BIN, ["buzz"] + argv)
     except OSError as e:
         print(f"buzz: cannot exec {REAL_BIN}: {e}", file=sys.stderr)
         return 2
