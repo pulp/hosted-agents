@@ -48,7 +48,7 @@ spec:
       # transcripts: transcripts-get forwards every call here and gets connection
       # refused (the 12-22/12-23 audits' fault, Brian's Claude staff f9be6cbf).
       - name: broker
-        image: ghcr.io/pulp/buzz-agent-auditor-rh@sha256:01300687fcd4e5063cba12786c7662032d5847463b6bf9fa37cd32ba182f7047  # v0.2.15 (base v0.3.11: broker output cap and memory watchdog), registry digest
+        image: ghcr.io/pulp/buzz-agent-auditor-rh@sha256:c582785d3c4c24aab5ae092d56c2f41b7383dd4893c0a9c90f0b4eab79e917ed  # v0.2.17 (base v0.3.14: PR 332 entrypoint fixes, PR 270 json pin, broker output cap), registry digest
         imagePullPolicy: IfNotPresent
         command:
         - /usr/local/bin/broker-start
@@ -139,7 +139,7 @@ spec:
       - name: agent
         # v0.2.0 is the GitHub move (approval-check over pulp/pulp-service); built from
         # tag buzz-agent-auditor-rh-v0.2.0, pinned by registry digest.
-        image: ghcr.io/pulp/buzz-agent-auditor-rh@sha256:01300687fcd4e5063cba12786c7662032d5847463b6bf9fa37cd32ba182f7047  # v0.2.15 (base v0.3.11: broker output cap and memory watchdog), registry digest
+        image: ghcr.io/pulp/buzz-agent-auditor-rh@sha256:c582785d3c4c24aab5ae092d56c2f41b7383dd4893c0a9c90f0b4eab79e917ed  # v0.2.17 (base v0.3.14: PR 332 entrypoint fixes, PR 270 json pin, broker output cap), registry digest
         imagePullPolicy: IfNotPresent
         securityContext:
           allowPrivilegeEscalation: false
@@ -150,7 +150,7 @@ spec:
         - name: AGENT_SLUG
           value: auditor-rh
         - name: AGENT_REVISION
-          value: v0.2.15
+          value: v0.2.17
         - name: AGENT_DEFINITION_REPO
           value: https://github.com/pulp/hosted-agents.git
         - name: AGENT_DEFINITION_REF
