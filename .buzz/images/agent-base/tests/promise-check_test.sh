@@ -5,7 +5,9 @@ PC="$(dirname "$0")/../promise-check"
 D=$(mktemp -d); trap 'rm -rf "$D"' EXIT
 pass=0 fail=0
 check() { if eval "$2"; then pass=$((pass+1)); else fail=$((fail+1)); echo "FAIL: $1"; fi; }
-export PROMISE_WAKES_FILE="$D/promises.json" PROMISE_WAKES_STAMP="$D/work/.promise-wakes"
+# URL empty too: inside an agent pod the entrypoint exports PROMISE_WAKES_URL,
+# and a set URL makes promise-check read the watcher instead of FILE.
+export PROMISE_WAKES_URL="" PROMISE_WAKES_FILE="$D/promises.json" PROMISE_WAKES_STAMP="$D/work/.promise-wakes"
 run() { out=$(python3 "$PC" 2>"$D/err"); rc=$?; }
 
 T=$(printf 'a%.0s' $(seq 64)); P=$(printf 'b%.0s' $(seq 64)); C=$(printf 'c%.0s' $(seq 64)); Q=$(printf 'd%.0s' $(seq 64))

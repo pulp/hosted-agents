@@ -28,6 +28,11 @@ jobs:
       - name: Test
         if: steps.changed.outputs.run == 'true'
         run: python3 -m unittest discover -s .buzz/images/agent-base/tests
+      # The pre-build tests the tag build runs, from the same shared list, so a
+      # PR that breaks one cannot look green while the tag build fails.
+      - name: Pre-build tests (shared with the tag build)
+        if: steps.changed.outputs.run == 'true'
+        run: bash .buzz/images/agent-base/ci-prebuild-tests.sh
       # Stop a real container and measure it: a PID 1 without a SIGTERM handler
       # only shows up in a real container stop (staff 7f0c35c0, 2026-12-26).
       # ubuntu-latest carries podman; the script builds the image locally.
