@@ -171,6 +171,7 @@ AGENT_STOP_IDLE_SECONDS=2 AGENT_STOP_HOLD_SECONDS=5 agent-entrypoint > "$OUT/log
 pid=$!
 sleep 3; kill -TERM $pid; wait $pid; RC=$?
 runlog="$S/entrypoint-runs.log"
+check "the run log records the boot" 'grep -Eq "^[0-9T:Z-]+ [^ ]+ t boot pid=[0-9]+$" "$runlog"'
 check "the run log records the start" 'grep -Eq "^[0-9T:Z-]+ [^ ]+ t start pid=[0-9]+ image=test def=" "$runlog"'
 check "the run log records the exit with the signal" 'grep -Eq "^[0-9T:Z-]+ [^ ]+ t exit signal=yes acp_rc=" "$runlog"'
 check "a cut thread turn is recorded for resume" '[ -s "$S/restart/cut-turns/"*.json ]'
@@ -239,6 +240,22 @@ pid=$!
 wait $pid; RC=$?
 check "the entrypoint exits with buzz-acp's own code (exit $RC)" '[ $RC -eq 101 ]'
 check "the run log records a buzz-acp exit without a signal" 'grep -q " exit signal=no acp_rc=101" "$S/entrypoint-runs.log"'
+
+# A buzz-acp that outlives the reap (the real case is uninterruptible I/O on
+# the state volume) must not hang the stop on the run log's wait:
+# AGENT_REAP_SECONDS=0 gives the give-up deterministically, because the reap
+# loop reads the just-KILLed child as still present before bash reaps it, and
+# the exit line then says acp_rc=stuck instead of waiting.
+S="$W/state-stuck"; export OUT="$W/out-stuck"; mkdir -p "$S" "$OUT"
+AGENT_SLUG=t AGENT_DEFINITION_REPO="file://$R" AGENT_DEFINITION_REF=main AGENT_REVISION=test \
+AGENT_STATE_DIR="$S" AGENT_SECRET_DIR="$W/sec" BUZZ_ACP_BIN=fake-acp TURN=8 IGNORE_TERM=1 \
+AGENT_STOP_IDLE_SECONDS=2 AGENT_STOP_HOLD_SECONDS=5 AGENT_TERM_DRAIN_SECONDS=3 \
+AGENT_REAP_SECONDS=0 agent-entrypoint > "$OUT/log" 2>&1 &
+pid=$!
+sleep 3; sent=$(date +%s); kill -TERM $pid; wait $pid; RC=$?
+ENDED=$(( $(date +%s) - sent ))
+check "an outliving buzz-acp does not hang the stop (entrypoint done ${ENDED}s after SIGTERM)" '[ $RC -eq 0 ] && [ $ENDED -le 15 ]'
+check "the run log records the outliving child as stuck" 'grep -q " exit signal=yes acp_rc=stuck" "$S/entrypoint-runs.log"'
 
 # A buzz-acp that ignores SIGTERM must not hold the container until the kubelet
 # kills it at the grace period (the 2026-12-23 roll did): the stop path bounds

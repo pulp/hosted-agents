@@ -16,6 +16,9 @@ run_log() {
   printf '%s %s %s %s\n' "$(date -u +%FT%TZ)" "$(hostname 2>/dev/null)" "$AGENT_SLUG" "$*" >> "$RUN_LOG" 2>/dev/null \
     || echo "agent-entrypoint: could not append to $RUN_LOG"
 }
+# Before anything slow: a container killed during the definition fetch leaves
+# no start line at all, and nothing on the volume says it ever booted.
+run_log "boot pid=$$"
 export CLAUDE_CONFIG_DIR=${CLAUDE_CONFIG_DIR:-$STATE/claude}
 export AGENT_WORKDIR=${AGENT_WORKDIR:-$STATE/work}
 export HOME=${HOME:-/home/agent}
@@ -379,7 +382,10 @@ while :; do
     # as the restart path does. 22s preStop + 3500s hold + 30s here + 30s note
     # still fits the deployments' 3600s grace.
     kill -0 "$child" 2>/dev/null && drain_child "${AGENT_TERM_DRAIN_SECONDS:-30}"
-    wait "$child" 2>/dev/null; acp_rc=$?
+    # Not a plain wait: drain_child deliberately gives up on a child that
+    # outlives the reap (uninterruptible I/O), and waiting for that one would
+    # hold the container until the kubelet's force kill.
+    if kill -0 "$child" 2>/dev/null; then acp_rc=stuck; else wait "$child" 2>/dev/null; acp_rc=$?; fi
     flush_reader
     note_cut_turns
     run_log "exit signal=yes acp_rc=$acp_rc"
