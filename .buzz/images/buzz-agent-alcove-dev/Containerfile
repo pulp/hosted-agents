@@ -16,7 +16,7 @@
 # ghcr.io/pulp/buzz-agent-alcove-dev.
 #
 # v0.1.0 is the first tag: launch image for the DESIGN go-live steps.
-FROM ghcr.io/pulp/buzz-agent-base:v0.3.12@sha256:a8e3f2d415522014129070a21c24d309119ff008f0bd1bd243cb0436767252e4
+FROM ghcr.io/pulp/buzz-agent-base:v0.3.14@sha256:8a81a8f40242f9273199a4cff95c633f6cd10abfc8991ea04cd448fed39c6ca8
 LABEL org.opencontainers.image.source=https://github.com/pulp/hosted-agents
 USER root
 
