@@ -1,0 +1,111 @@
+diff --git a/crates/buzz-acp/src/acp.rs b/crates/buzz-acp/src/acp.rs
+index 1605ba1e..c929b24e 100644
+--- a/crates/buzz-acp/src/acp.rs
++++ b/crates/buzz-acp/src/acp.rs
+@@ -138,9 +138,9 @@ fn session_close_advertised(initialize_result: &serde_json::Value) -> bool {
+         .is_some_and(|v| !v.is_null() && v.as_bool() != Some(false))
+ }
+ 
+-fn build_initialize_params() -> serde_json::Value {
++fn build_initialize_params(protocol_version: u32) -> serde_json::Value {
+     serde_json::json!({
+-        "protocolVersion": 2,
++        "protocolVersion": protocol_version,
+         "clientCapabilities": build_client_capabilities(),
+         "clientInfo": {
+             "name": "buzz-acp",
+@@ -698,8 +698,29 @@ impl AcpClient {
+     pub async fn initialize(&mut self) -> Result<serde_json::Value, AcpError> {
+         // Requesting version 2 is an intentional temporary pin — we are squatting
+         // on ACP v2 ahead of the upstream ACP RFD. Revisit when that RFD merges.
+-        let params = build_initialize_params();
+-        let result = self.send_request("initialize", params).await?;
++        //
++        // claude-agent-acp 0.109 and later serve a real ACP v2, and our version 2
++        // request carries version 1's parameters (`clientInfo`, `clientCapabilities`),
++        // so they refuse it with -32602 Invalid params (block/buzz-app#5461). They
++        // still serve version 1, which older adapters negotiate down to anyway, so on
++        // that refusal ask once more at version 1.
++        let result = match self
++            .send_request("initialize", build_initialize_params(2))
++            .await
++        {
++            Err(AcpError::AgentError {
++                code: -32602,
++                message,
++            }) => {
++                tracing::info!(
++                    target: "acp::init",
++                    "initialize at protocol version 2 refused ({message}); asking for version 1"
++                );
++                self.send_request("initialize", build_initialize_params(1))
++                    .await?
++            }
++            other => other?,
++        };
+         self.steering_supported = result
+             .pointer("/_meta/steering/supported")
+             .and_then(|v| v.as_bool())
+@@ -3663,6 +3684,62 @@ mod tests {
+         );
+     }
+ 
++    /// An adapter that refuses the version 2 initialize with -32602 (claude-agent-acp
++    /// 0.109 and later, block/buzz-app#5461) is asked again at version 1, and the
++    /// session that follows uses the next request id.
++    #[tokio::test]
++    async fn initialize_retries_at_version_1_after_invalid_params() {
++        let script = r#"
++            read -t 2 init
++            case "$init" in *'"protocolVersion":2'*) ;; *) exit 3 ;; esac
++            echo '{"jsonrpc":"2.0","id":0,"error":{"code":-32602,"message":"Invalid params"}}'
++            read -t 2 init
++            case "$init" in *'"protocolVersion":1'*) ;; *) exit 4 ;; esac
++            echo '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"agentCapabilities":{}}}'
++            read -t 2 _req
++            echo '{"jsonrpc":"2.0","id":2,"result":{"worked":true}}'
++            sleep 1
++        "#;
++        let mut client = spawn_script(script).await;
++        let init = client
++            .initialize()
++            .await
++            .expect("initialize should succeed at version 1");
++        assert_eq!(init["protocolVersion"].as_u64(), Some(1));
++        let result = client
++            .send_request("test/echo", serde_json::json!({}))
++            .await
++            .expect("request after the retried initialize");
++        assert_eq!(result["worked"], serde_json::json!(true));
++    }
++
++    /// Only -32602 is retried: any other initialize error is returned as it came.
++    #[tokio::test]
++    async fn initialize_does_not_retry_other_errors() {
++        let script = r#"
++            read -t 2 _init
++            echo '{"jsonrpc":"2.0","id":0,"error":{"code":-32603,"message":"Internal error"}}'
++            if read -t 1 _again; then
++                echo '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"agentCapabilities":{}}}'
++            fi
++            sleep 1
++        "#;
++        let mut client = spawn_script(script).await;
++        match client.initialize().await {
++            Err(AcpError::AgentError { code: -32603, .. }) => {}
++            other => panic!("expected the -32603 error, got {other:?}"),
++        }
++    }
++
++    #[test]
++    fn initialize_params_carry_the_requested_version() {
++        for version in [1u32, 2] {
++            let params = build_initialize_params(version);
++            assert_eq!(params["protocolVersion"].as_u64(), Some(u64::from(version)));
++            assert_eq!(params["clientInfo"]["name"].as_str(), Some("buzz-acp"));
++        }
++    }
++
+     /// Same as `agent_request_with_matching_id_not_consumed_as_response` but
+     /// exercises the non-idle `read_until_response` path (via `send_request`).
+     #[tokio::test]

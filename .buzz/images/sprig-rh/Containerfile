@@ -1,9 +1,9 @@
 # sprig-rh: buzz-sprig (buzz-acp, buzz and friends in one musl binary) rebuilt
-# from the bmbouter/buzz fork 16eb0b66, the revision ghcr.io/block/buzz-sprig@sha256:40c2775f
-# (agent-base's old FROM) was built from, plus the carried patches. A copy of
+# from the bmbouter/buzz fork f9205d07 (6 commits past the old 16eb0b66; relay,
+# webhook gateway and web work only) plus the carried patches. A copy of
 # Personal's sprig build (RH parity phase C): code is copied, nothing is shared.
 # Upstream block/buzz removed buzz-acp and the sprig image on 2026-12-10 (PR 10347),
-# so the fork is where we maintain it (staff 4212368c); same revision as before.
+# so the fork is where we maintain it (staff 4212368c).
 # Bump BUZZ_REV and the patches together, deliberately.
 # heartbeat-gate.patch: --heartbeat-gate and --metrics-addr, so agent-base's
 # promise-check can gate each heartbeat. Drop it once upstream carries the feature.
@@ -11,14 +11,30 @@
 # text with no file attached, instead of posting a bare mention (an agent lost
 # four turns to a stdin redirect that read /dev/null on 2026-12-27). Drop it
 # once the fork revision carries the fix.
+# wire-initialize-v1.patch: newer claude-agent-acp refuses our version 2
+# initialize, so this asks again at version 1 (Brian's Claude, staff 4212368c).
+# wire-stdout-always-read.patch: reads the agent's output between turns too,
+# so it cannot block after 64 KB (block/buzz#10635). Drop both once the fork
+# revision carries the fixes.
+# session-close-part1-on-drop.patch and session-close-part2-idle-reaper.patch:
+# close dropped and idle thread sessions (session/close, BUZZ_ACP_IDLE_SESSION_TTL)
+# so per-thread provider subprocesses stop leaking. Ported to f9205d07.
+# The order matters: heartbeat-gate, refuse-empty-send, wire-initialize-v1,
+# wire-stdout-always-read, then the two session-close patches on top
+# (part1 adds pool.rs state part2 builds on; wire-initialize-v1 needs the
+# earlier patches' context). The for loop below applies exactly that order.
 FROM docker.io/library/rust:1.100-alpine3.22@sha256:419cec9d3164c20ff947f01dc63ac3f0c826d8dadb04946099353b05526ebfb5 AS builder
-ARG BUZZ_REV=16eb0b6685a9ea5cd06275aed172903dac69f225
+ARG BUZZ_REV=f9205d07044504fb6390455070690e5c3bcd3eaf
 RUN apk add --no-cache build-base cmake git musl-dev openssl-dev openssl-libs-static perl pkgconf protoc
 WORKDIR /build
 RUN git init -q . && git fetch -q --depth 1 https://github.com/bmbouter/buzz "$BUZZ_REV" \
  && git checkout -q FETCH_HEAD && test "$(git rev-parse HEAD)" = "$BUZZ_REV"
 COPY patches/ /patches/
-RUN for p in /patches/*.patch; do git apply "$p"; done
+RUN for p in heartbeat-gate refuse-empty-send wire-initialize-v1 wire-stdout-always-read \
+            session-close-part1-on-drop session-close-part2-idle-reaper; do \
+      git apply "/patches/$p.patch" || exit 1; \
+    done; \
+    test "$(ls -1 /patches/*.patch | wc -l)" -eq 6
 RUN cargo build --locked --profile sprig -p sprig && strip target/sprig/sprig
 # buzz-acp's own tests gate the image. Their fake agents are bash and python3
 # scripts, which the alpine builder lacks (run 183: 124 failures). Tests that
@@ -39,9 +55,10 @@ RUN apk add --no-cache bash python3 tini-static \
 # The tests serve and connect on loopback. A RUN with no network gets its own
 # namespace with only its own loopback, so no runner firewall can get in the way.
 # The second run gates the refuse-empty-send patch's own tests (filter
-# empty_send) without betting the build on the rest of buzz-cli's suite.
+# empty_text, the substring its two test names share in the f9205d07 version)
+# without betting the build on the rest of buzz-cli's suite.
 RUN --network=none tini-static -s -- cargo nextest run --offline --locked -p buzz-acp -j 1 \
- && cargo nextest run --offline --locked -p buzz-cli -j 1 empty_send \
+ && cargo nextest run --offline --locked -p buzz-cli -j 1 empty_text \
  && touch /build/tests-passed
 
 FROM docker.io/library/alpine:3.24@sha256:f59abe656b692d901e184be3445e084786602108599d2a51d229c0f5a48c71bf

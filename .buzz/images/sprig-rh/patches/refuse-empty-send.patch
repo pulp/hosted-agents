@@ -1,109 +1,64 @@
-From be8f7a8a21dc9197c2c3143dcf70fde48717eb15 Mon Sep 17 00:00:00 2001
-From: "cos-rh (AI agent)" <cos-rh@agents.pulpproject.org>
-Date: Sun, 27 Dec 2026 12:39:02 +0000
-Subject: [PATCH] fix(buzz-cli): refuse an empty messages send
-
-The relay accepts an empty text, so a send whose stdin redirect went
-wrong (a trailing </dev/null after < file, a pipe that fed another
-command) posts a bare mention that wakes its target for nothing and
-costs the target a turn. An always-on agent did this four times in one
-morning.
-
-Refuse before any network call when the final text is empty or
-whitespace and no file is attached; media-only messages stay allowed.
-
-Two tests bind the guard at the production seam against an unreachable
-client: empty text without a file is refused with the usage error, and
-empty text with a file attached gets past the guard to the upload.
-
-Co-Authored-By: Claude Code <noreply@anthropic.com>
-Signed-off-by: cos-rh (AI agent) <cos-rh@agents.pulpproject.org>
----
- crates/buzz-cli/src/commands/messages.rs | 57 +++++++++++++++++++++++-
- 1 file changed, 56 insertions(+), 1 deletion(-)
-
 diff --git a/crates/buzz-cli/src/commands/messages.rs b/crates/buzz-cli/src/commands/messages.rs
-index f80f928d..7d579075 100644
+index ec5aa7fb..ce187d93 100644
 --- a/crates/buzz-cli/src/commands/messages.rs
 +++ b/crates/buzz-cli/src/commands/messages.rs
-@@ -618,6 +618,13 @@ pub async fn cmd_send_message(
+@@ -678,6 +678,13 @@ pub async fn cmd_send_message(
      // bugs for agent and human users alike.
      p.content = read_or_stdin(&p.content)?;
      validate_content_size(&p.content)?;
-+    // The relay accepts an empty text, but no caller wants one: an agent
-+    // whose stdin redirect went wrong sends a bare mention that wakes its
-+    // target for nothing. Refuse before any network call, unless a file is
-+    // attached (media-only messages are legitimate).
-+    if p.files.is_empty() && p.content.trim().is_empty() {
-+        return Err(CliError::Usage("refusing to send an empty message: --content - read no text (stdin was empty or closed); pass text via --content or a file on stdin, or attach a file to send media without text".into()));
++    // An empty text with no file posts as a bare mention that wakes everyone
++    // tagged for nothing, so refuse it before any network call.
++    if p.content.trim().is_empty() && p.files.is_empty() {
++        return Err(CliError::Usage(
++            "message text is empty and no --file is attached; nothing to send".into(),
++        ));
 +    }
      if let Some(ref r) = p.reply_to {
          validate_hex64(r)?;
      }
-@@ -1088,7 +1095,7 @@ mod tests {
-         find_root_from_tags, format_events, match_profiles_by_name, merge_message_mentions,
-         missing_members, normalize_explicit_mentions, parse_member_pubkeys,
-         resolve_names_to_pubkeys, resolve_thread_target, thread_ref_from_event,
--        thread_ref_from_parent_tags, BuzzClient, CliError, Uuid,
-+        thread_ref_from_parent_tags, BuzzClient, CliError, SendMessageParams, Uuid,
-     };
-     use buzz_sdk::mentions::{
-         extract_at_mentions_with_known, extract_at_names, match_names_to_profiles, MentionProfile,
-@@ -1153,6 +1160,54 @@ mod tests {
-         assert!(error.to_string().contains("invalid UUID"));
+@@ -1918,6 +1925,45 @@ mod tests {
+         }
      }
  
-+    // The client points at an unreachable address: the empty-text guard fires
-+    // before any network call, so these tests prove the refusal (and, with a
-+    // file attached, that the call gets past it to the upload) without a relay.
 +    #[tokio::test]
-+    async fn empty_send_without_a_file_is_refused_before_any_network_call() {
-+        let client =
-+            BuzzClient::new("http://127.0.0.1:1".into(), Keys::generate(), None, None).unwrap();
-+        let error = cmd_send_message(
-+            &client,
-+            SendMessageParams {
-+                channel_id: "123e4567-e89b-12d3-a456-426614174000".into(),
-+                content: "   \n\t".into(),
-+                kind: None,
-+                reply_to: None,
-+                broadcast: false,
-+                files: vec![],
-+                mentions: vec![],
-+            },
++    async fn cmd_send_message_refuses_empty_text_before_any_network_call() {
++        let (url, query_count, captured_event) = fake_send_relay("[]".to_string()).await;
++        let client = BuzzClient::new(
++            url,
++            crate::credentials::Credentials::from_keys(Keys::generate()),
 +        )
-+        .await
-+        .unwrap_err();
-+
-+        assert!(matches!(error, CliError::Usage(_)));
-+        assert!(error.to_string().contains("refusing to send an empty message"));
++        .unwrap();
++        for content in ["", " \n\t\n"] {
++            let mut params = send_params(content);
++            params.mentions = vec!["11".repeat(32)];
++            let err = cmd_send_message(&client, params).await.unwrap_err();
++            assert!(
++                matches!(&err, CliError::Usage(m) if m.contains("empty")),
++                "unexpected error: {err:?}"
++            );
++        }
++        assert_eq!(query_count.load(Ordering::Relaxed), 0);
++        assert!(captured_event.lock().unwrap().is_none());
 +    }
 +
 +    #[tokio::test]
-+    async fn empty_send_with_a_file_attached_is_not_refused() {
-+        let client =
-+            BuzzClient::new("http://127.0.0.1:1".into(), Keys::generate(), None, None).unwrap();
-+        let error = cmd_send_message(
-+            &client,
-+            SendMessageParams {
-+                channel_id: "123e4567-e89b-12d3-a456-426614174000".into(),
-+                content: " ".into(),
-+                kind: None,
-+                reply_to: None,
-+                broadcast: false,
-+                files: vec!["/nonexistent/attachment.png".into()],
-+                mentions: vec![],
-+            },
++    async fn cmd_send_message_allows_empty_text_with_a_file() {
++        let (url, _, _) = fake_send_relay("[]".to_string()).await;
++        let client = BuzzClient::new(
++            url,
++            crate::credentials::Credentials::from_keys(Keys::generate()),
 +        )
-+        .await
-+        .unwrap_err();
-+
-+        assert!(!error.to_string().contains("refusing to send an empty message"));
++        .unwrap();
++        let mut params = send_params("");
++        params.files = vec!["/nonexistent/buzz-empty-send-test.png".to_string()];
++        let err = cmd_send_message(&client, params).await.unwrap_err();
++        // Past the empty-text check: the failure is the attachment upload's.
++        assert!(
++            matches!(&err, CliError::Usage(m) if m.contains("cannot access")),
++            "unexpected error: {err:?}"
++        );
 +    }
 +
-     #[test]
-     fn selected_event_derives_authoritative_channel_and_root() {
-         let channel = "123e4567-e89b-12d3-a456-426614174000";
--- 
-2.54.1
-
+     #[tokio::test]
+     async fn cmd_send_message_submits_millisecond_timestamp_for_roots_and_replies() {
+         let root = "11".repeat(32);

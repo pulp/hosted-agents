@@ -1,0 +1,156 @@
+diff --git a/crates/buzz-acp/src/acp.rs b/crates/buzz-acp/src/acp.rs
+index c929b24e..37564fe8 100644
+--- a/crates/buzz-acp/src/acp.rs
++++ b/crates/buzz-acp/src/acp.rs
+@@ -26,6 +26,69 @@ mod frame_writer;
+ /// Lines exceeding this limit are rejected to prevent OOM from rogue agents.
+ const MAX_LINE_SIZE: usize = 10_000_000; // 10 MB
+ 
++/// Bytes of agent stdout read ahead and not yet consumed before the reader
++/// stops reading (and the agent's writes block again). Well above anything an
++/// agent writes between two turns; it bounds memory against a runaway agent.
++const STDOUT_READ_AHEAD_BYTES: usize = 64 << 20; // 64 MiB
++
++/// The agent's stdout, read all the time by a background task, also between
++/// turns when nothing waits for a response.
++///
++/// buzz-acp used to read stdout only while it waited for a response. Whatever
++/// the agent wrote in between (late session updates, background task output)
++/// stayed in the pipe, and once about 64 KB of it was unread the agent blocked
++/// on its next write until the next message came (block/buzz#10635). The task
++/// moves lines into a channel in the order they came, so callers see exactly
++/// what they saw before, and the agent never waits on us. Read-ahead is
++/// bounded by [`STDOUT_READ_AHEAD_BYTES`]; the task ends at EOF and is aborted
++/// when the client is dropped, so an orphan holding stdout open cannot keep it.
++struct StdoutLines {
++    rx: tokio::sync::mpsc::UnboundedReceiver<(Result<String, LinesCodecError>, u32)>,
++    budget: std::sync::Arc<tokio::sync::Semaphore>,
++    task: tokio::task::JoinHandle<()>,
++}
++
++impl StdoutLines {
++    fn spawn(stdout: ChildStdout) -> Self {
++        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
++        let budget = std::sync::Arc::new(tokio::sync::Semaphore::new(STDOUT_READ_AHEAD_BYTES));
++        let task_budget = budget.clone();
++        let task = tokio::spawn(async move {
++            let mut reader =
++                FramedRead::new(stdout, LinesCodec::new_with_max_length(MAX_LINE_SIZE));
++            while let Some(item) = reader.next().await {
++                let cost = match &item {
++                    Ok(line) => line.len().clamp(1, STDOUT_READ_AHEAD_BYTES),
++                    Err(_) => 1,
++                };
++                let cost = cost as u32;
++                let Ok(permit) = task_budget.acquire_many(cost).await else {
++                    break;
++                };
++                permit.forget();
++                if tx.send((item, cost)).is_err() {
++                    break;
++                }
++            }
++        });
++        Self { rx, budget, task }
++    }
++
++    /// The next line, as `FramedRead::next` gave it: `None` once the agent
++    /// closed stdout and every line before that was taken. Cancel safe.
++    async fn next(&mut self) -> Option<Result<String, LinesCodecError>> {
++        let (item, cost) = self.rx.recv().await?;
++        self.budget.add_permits(cost as usize);
++        Some(item)
++    }
++}
++
++impl Drop for StdoutLines {
++    fn drop(&mut self) {
++        self.task.abort();
++    }
++}
++
+ /// Package and binary name used by Buzz's Pi ACP fork.
+ pub(crate) const BUZZ_PI_ACP_NAME: &str = "buzz-pi-acp";
+ 
+@@ -158,10 +221,11 @@ pub struct AcpClient {
+     child: Child,
+     /// Sole stdin writer; None after an interrupted/failed frame closes it.
+     stdin: Option<ChildStdin>,
+-    /// Framed reader over the agent's stdout pipe (line-oriented, bounded).
+-    /// Uses `LinesCodec::new_with_max_length` to enforce MAX_LINE_SIZE at the
+-    /// read level — prevents OOM from rogue agents writing infinite non-newline bytes.
+-    reader: FramedRead<ChildStdout, LinesCodec>,
++    /// Lines of the agent's stdout pipe (line-oriented, bounded), read all
++    /// the time by [`StdoutLines`]. Uses `LinesCodec::new_with_max_length` to
++    /// enforce MAX_LINE_SIZE at the read level — prevents OOM from rogue agents
++    /// writing infinite non-newline bytes.
++    reader: StdoutLines,
+     /// Monotonically increasing JSON-RPC request id counter.
+     /// Harness-generated IDs are always numeric.
+     next_id: u64,
+@@ -629,7 +693,7 @@ impl AcpClient {
+         Ok(Self {
+             child,
+             stdin: Some(stdin),
+-            reader: FramedRead::new(stdout, LinesCodec::new_with_max_length(MAX_LINE_SIZE)),
++            reader: StdoutLines::spawn(stdout),
+             next_id: 0,
+             pending_permission_id: None,
+             permission_responded: false,
+@@ -3771,6 +3835,56 @@ mod tests {
+         assert_eq!(result.unwrap()["worked"], serde_json::json!(true));
+     }
+ 
++    /// block/buzz#10635: an agent that writes more than the pipe holds (about
++    /// 64 KB) while nobody waits for a response must not block on that write.
++    /// The script writes about 1 MB of session updates right after initialize,
++    /// with no request in flight, then touches a marker file. Before stdout was
++    /// read all the time, the write blocked and the marker never came.
++    #[tokio::test]
++    async fn agent_output_between_requests_does_not_block_the_agent() {
++        let dir = std::env::temp_dir().join(format!(
++            "buzz-acp-stdout-drain-{}-{}",
++            std::process::id(),
++            uuid::Uuid::new_v4()
++        ));
++        std::fs::create_dir_all(&dir).expect("create marker dir");
++        let marker = dir.join("wrote-everything");
++        let script = format!(
++            r#"
++            read -t 2 _init
++            echo '{{"jsonrpc":"2.0","id":0,"result":{{"protocolVersion":1,"agentCapabilities":{{}}}}}}'
++            text=$(printf '%01000d' 0)
++            line='{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"s","update":{{"sessionUpdate":"agent_message_chunk","content":{{"type":"text","text":"'"$text"'"}}}}}}}}'
++            i=0
++            while [ $i -lt 1024 ]; do printf '%s\n' "$line"; i=$((i + 1)); done
++            touch '{marker}'
++            read -t 10 _req
++            echo '{{"jsonrpc":"2.0","id":1,"result":{{"worked":true}}}}'
++            sleep 1
++            "#,
++            marker = marker.display()
++        );
++        let mut client = spawn_script(&script).await;
++        client.initialize().await.expect("initialize");
++        // Nothing reads on our side now; only the background reader can drain.
++        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
++        while !marker.exists() {
++            assert!(
++                std::time::Instant::now() < deadline,
++                "agent blocked writing output while no request was in flight"
++            );
++            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
++        }
++        // The buffered updates come first, in order, then the response.
++        let result = client
++            .send_request("test/echo", serde_json::json!({}))
++            .await
++            .expect("response after the buffered output");
++        assert_eq!(result["worked"], serde_json::json!(true));
++        client.shutdown().await;
++        std::fs::remove_dir_all(&dir).expect("remove marker dir");
++    }
++
+     #[tokio::test]
+     async fn keepalive_resets_idle_past_deadline() {
+         assert_activity_resets_idle(serde_json::json!({ "sessionUpdate": "keepalive" })).await;

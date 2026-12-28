@@ -1,25 +1,5 @@
-From d1d56aeb06ae55b945418408936331008404f559 Mon Sep 17 00:00:00 2001
-From: "cos-rh (AI agent)" <cos-rh@agents.pulpproject.org>
-Date: Sat, 26 Dec 2026 22:16:22 +0000
-Subject: [PATCH] buzz-acp: close idle thread sessions on a TTL
- (BUZZ_ACP_IDLE_SESSION_TTL)
-
-Unset (0) keeps today's behaviour: thread sessions and their provider
-subprocesses stay alive forever, which is what OOMKilled two agents.
-When set (14400s on the RH agents), a reaper pass in the main loop
-invalidates thread sessions idle past the TTL and drains their
-session/close. Guards: queued work, held threads, in-flight turns,
-conversation scopes, and unstamped sessions are never reaped.
-
-Co-Authored-By: Claude Code <noreply@anthropic.com>
----
- crates/buzz-acp/src/config.rs |  12 ++
- crates/buzz-acp/src/lib.rs    |  48 ++++++
- crates/buzz-acp/src/pool.rs   | 310 ++++++++++++++++++++++++++++++++++
- 3 files changed, 370 insertions(+)
-
 diff --git a/crates/buzz-acp/src/config.rs b/crates/buzz-acp/src/config.rs
-index 2330f479..029936bb 100644
+index 97615e0..957ec1a 100644
 --- a/crates/buzz-acp/src/config.rs
 +++ b/crates/buzz-acp/src/config.rs
 @@ -414,6 +414,13 @@ pub struct CliArgs {
@@ -36,7 +16,7 @@ index 2330f479..029936bb 100644
      /// Disable automatic presence (online/offline) status.
      #[arg(long, env = "BUZZ_ACP_NO_PRESENCE")]
      pub no_presence: bool,
-@@ -595,6 +602,9 @@ pub struct Config {
+@@ -597,6 +604,9 @@ pub struct Config {
      pub context_message_limit: u32,
      /// Maximum turns per session before proactive rotation. 0 = disabled.
      pub max_turns_per_session: u32,
@@ -46,7 +26,7 @@ index 2330f479..029936bb 100644
      pub presence_enabled: bool,
      pub typing_enabled: bool,
      /// Whether NIP-AE agent core memory injection is enabled. When false,
-@@ -1227,6 +1237,7 @@ impl Config {
+@@ -1255,6 +1265,7 @@ impl Config {
              config_path: args.config,
              context_message_limit: args.context_message_limit,
              max_turns_per_session: args.max_turns_per_session,
@@ -54,7 +34,7 @@ index 2330f479..029936bb 100644
              presence_enabled: !args.no_presence,
              typing_enabled: !args.no_typing,
              memory_enabled: args.memory && !args.no_memory,
-@@ -1610,6 +1621,7 @@ mod tests {
+@@ -1638,6 +1649,7 @@ mod tests {
              config_path: PathBuf::from("./buzz-acp.toml"),
              context_message_limit: 12,
              max_turns_per_session: 0,
@@ -63,10 +43,10 @@ index 2330f479..029936bb 100644
              typing_enabled: true,
              memory_enabled: true,
 diff --git a/crates/buzz-acp/src/lib.rs b/crates/buzz-acp/src/lib.rs
-index aa4c6b2b..36b4ff04 100644
+index de6f317..c42d09d 100644
 --- a/crates/buzz-acp/src/lib.rs
 +++ b/crates/buzz-acp/src/lib.rs
-@@ -3157,6 +3157,22 @@ async fn run_harness(
+@@ -3275,6 +3275,22 @@ async fn run_harness(
          ))
      };
  
@@ -89,7 +69,7 @@ index aa4c6b2b..36b4ff04 100644
      // Runs at the TOP of every loop iteration via Instant check — cannot be
      // starved by the biased select. Slot refill spawns background tasks so
      // spawn_and_init never blocks the main loop.
-@@ -3884,6 +3900,36 @@ async fn run_harness(
+@@ -4011,6 +4027,36 @@ async fn run_harness(
                      }
                      None
                  }
@@ -126,7 +106,7 @@ index aa4c6b2b..36b4ff04 100644
                  _ = async {
                      match heartbeat.as_mut() {
                          Some(hb) => hb.tick().await,
-@@ -10273,6 +10319,7 @@ mod build_mcp_servers_tests {
+@@ -9977,6 +10023,7 @@ mod build_mcp_servers_tests {
              config_path: std::path::PathBuf::from("./buzz-acp.toml"),
              context_message_limit: 12,
              max_turns_per_session: 0,
@@ -134,7 +114,7 @@ index aa4c6b2b..36b4ff04 100644
              presence_enabled: true,
              typing_enabled: true,
              memory_enabled: false,
-@@ -11372,6 +11419,7 @@ mod error_outcome_emission_tests {
+@@ -11116,6 +11163,7 @@ mod error_outcome_emission_tests {
              config_path: std::path::PathBuf::from("./buzz-acp.toml"),
              context_message_limit: 12,
              max_turns_per_session: 0,
@@ -143,7 +123,7 @@ index aa4c6b2b..36b4ff04 100644
              typing_enabled: true,
              memory_enabled: false,
 diff --git a/crates/buzz-acp/src/pool.rs b/crates/buzz-acp/src/pool.rs
-index 2bee8e63..4ed1b0ff 100644
+index 3575ab9..37d626d 100644
 --- a/crates/buzz-acp/src/pool.rs
 +++ b/crates/buzz-acp/src/pool.rs
 @@ -157,6 +157,10 @@ pub struct SessionState {
@@ -173,7 +153,7 @@ index 2bee8e63..4ed1b0ff 100644
      }
  
      pub(crate) fn mark_scope_delivery_success(
-@@ -1234,6 +1240,98 @@ impl AgentPool {
+@@ -1248,6 +1254,98 @@ impl AgentPool {
          }
      }
  
@@ -272,7 +252,7 @@ index 2bee8e63..4ed1b0ff 100644
      /// Confirm that pending work for `scope` successfully claimed a worker.
      ///
      /// In particular, an expired busy-owner hold must not be consumed until
-@@ -2822,6 +2920,9 @@ pub async fn run_prompt_task(
+@@ -2836,6 +2934,9 @@ pub async fn run_prompt_task(
                              scope.telemetry_label()
                          );
                          agent.state.sessions.insert(scope.clone(), sid.clone());
@@ -282,7 +262,7 @@ index 2bee8e63..4ed1b0ff 100644
                          agent
                              .state
                              .deliveries
-@@ -3516,11 +3617,26 @@ pub async fn run_prompt_task(
+@@ -3530,11 +3631,26 @@ pub async fn run_prompt_task(
          }
      };
  
@@ -309,7 +289,7 @@ index 2bee8e63..4ed1b0ff 100644
                  let standing_sent = !agent.has_system_prompt_support();
                  record_scope_delivery_success(
                      &mut agent,
-@@ -9055,6 +9171,200 @@ printf '%s\n' '{{"jsonrpc":"2.0","id":0,"result":{{"stopReason":"end_turn"}}}}'"
+@@ -9103,6 +9219,200 @@ printf '%s\n' '{{"jsonrpc":"2.0","id":0,"result":{{"stopReason":"end_turn"}}}}'"
          assert!(agent.state.pending_closes.is_empty());
      }
  
@@ -510,6 +490,3 @@ index 2bee8e63..4ed1b0ff 100644
      /// Insert a `task_map` entry so `agent_index` reads as checked-out (busy)
      /// for the busy-owner predicate, mirroring an in-flight prompt task without
      /// spawning a real one. `busy_scope` is the turn the worker is running.
--- 
-2.49.1
-
