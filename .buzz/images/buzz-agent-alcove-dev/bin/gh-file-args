@@ -577,8 +577,14 @@ class Rewriter:
                 "argument: a shell expands double-quoted text before this "
                 "wrapper runs, so `...` and $(...) in it execute as commands "
                 "(staff ccc4ce14, 2026-12-28). glab has no file-reading flag "
-                "here; pass the body as JSON on stdin with "
-                "glab api --input - instead")
+                "here; pass the body as JSON on stdin with the api form "
+                "instead, e.g. for an app-interface MR:\n"
+                "  printf '%s' '{\"title\": \"MR title\", "
+                "\"description\": \"MR body\"}' \\\n"
+                "    | glab api projects/service%2Fapp-interface/"
+                "merge_requests --method POST --input -\n"
+                "(the project path is URL-encoded: service/app-interface "
+                "becomes service%2Fapp-interface)")
         file_flag = {"--body": "--body-file", "--notes": "--notes-file",
                      "-b": "--body-file"}[flag]
         refuse(
@@ -992,6 +998,30 @@ def self_test():
                      ["mr", "update", "--description", "y"]):
             for broker in (False, True):
                 gcheck(list(argv), broker, None, must_refuse=True)
+        # The refusal names the complete working form, and that form passes
+        # both modes (review of PR 315): with --description/--message
+        # refused, glab api --input - with the JSON on stdin is the one way
+        # to carry a body.
+        example = ["api", "projects/service%2Fapp-interface/merge_requests",
+                   "--method", "POST", "--input", "-"]
+        try:
+            Rewriter(broker=False, tool="glab").walk(["mr", "create", "-d", "y"])
+            bad += 1
+            print("FAIL glab mr create -d: must refuse")
+        except Refuse as e:
+            if ("glab api projects/service%2Fapp-interface/merge_requests "
+                    "--method POST --input -") not in str(e):
+                bad += 1
+                print(f"FAIL glab refusal example: {e}")
+        gcheck(list(example), False, list(example), want_stdin=None)
+        check_allowlist(list(example), "glab")
+        r = Rewriter(broker=True, tool="glab")
+        r.captured = "/tmp/captured"
+        got, _ = r.walk(list(example))
+        if got != ["api", "projects/service%2Fapp-interface/merge_requests",
+                   "--method", "POST", "--input", "/tmp/captured"]:
+            bad += 1
+            print(f"FAIL glab broker example: {got}")
         # glab mr create and issue create have no file flags: a file-shaped
         # flag on them is refused, not passed to glab in the broker.
         gcheck(["mr", "create", "--body-file", body], False, None,

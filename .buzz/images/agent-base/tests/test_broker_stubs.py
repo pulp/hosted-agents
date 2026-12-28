@@ -1429,6 +1429,53 @@ class ForwardingTest(unittest.TestCase):
                     token_name = "GH_TOKEN" if tool == "gh" else "GITLAB_TOKEN"
                     self.assertNotIn(token_name, p.stderr, f"{tool} {argv_}: refusal comes first")
 
+    def test_glab_mr_body_example_passes_session_and_broker_stubs(self):
+        # Review of PR 315: with --description/--message refused, glab mr
+        # create can no longer carry a body, so the refusal's own example
+        # (glab api ... --input - with the JSON on stdin) must pass the
+        # session stub and the broker stub end to end.
+        stub = os.path.join(IMAGES, "buzz-agent-pulpbot", "bin", "glab")
+        example = ["api", "projects/service%2Fapp-interface/merge_requests",
+                   "--method", "POST", "--input", "-"]
+        body = '{"title": "MR title", "description": "MR body"}'
+        with tempfile.TemporaryDirectory() as d:
+            argv_file = os.path.join(d, "argv.log")
+            stdin_file = os.path.join(d, "stdin.log")
+            broker = os.path.join(d, "broker-client")
+            with open(broker, "w") as f:
+                f.write('#!/bin/sh\nprintf "%s\\n" "$@" > "$ARGV_LOG"\ncat > "$STDIN_LOG"\n'
+                        'echo forwarded\nexit 0\n')
+            os.chmod(broker, 0o755)
+            env = dict(os.environ,
+                       PATH=d + ":" + os.path.dirname(stub) + ":" + os.environ["PATH"],
+                       ARGV_LOG=argv_file, STDIN_LOG=stdin_file)
+            # Session stub: the JSON on the caller's stdin is forwarded
+            # untouched with --input - and reaches the broker.
+            p = subprocess.run([stub, *example], capture_output=True, text=True,
+                               env=env, input=body)
+            self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+            self.assertIn("forwarded", p.stdout)
+            self.assertEqual(open(argv_file).read().splitlines(), ["glab"] + example)
+            self.assertEqual(open(stdin_file).read(), body)
+            # Broker stub: the broker side of the same stub is the
+            # gh-file-args glab-broker run the stub sources, so exercise
+            # that directly (the exec of the real /usr/bin/glab is the one
+            # step a test host cannot stand in for). The example must pass
+            # the allowlist, and its stdin JSON must be captured to the
+            # temp file --input then points at.
+            helper = os.path.join(os.path.dirname(stub), "gh-file-args")
+            p = subprocess.run(["python3", helper, "glab-broker", *example],
+                               capture_output=True, text=True, input=body)
+            self.assertEqual(p.returncode, 0, p.stderr)
+            lines = p.stdout.splitlines()
+            self.assertTrue(lines[0].startswith("tmp="), p.stdout)
+            tmp = lines[0][len("tmp="):]
+            self.assertNotEqual(tmp, "", "stdin must be captured")
+            self.assertEqual(open(tmp).read(), body)
+            sent = lines[1].split()[2:]  # after "set --"
+            self.assertEqual(sent[sent.index("--input") + 1], tmp)
+            self.assertEqual(sent[:sent.index("--input")], example[:example.index("--input")])
+
     def test_aws_and_oc_ro_wrappers_refuse_broker_file_args(self):
         # File arguments across the broker (staff review of PR 99, the gaps
         # closed in PR 100): these wrappers run their client in the broker
