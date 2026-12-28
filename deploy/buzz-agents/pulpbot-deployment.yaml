@@ -88,13 +88,17 @@ spec:
         # reach-selftest holds the credentials it checks.
         - name: BROKER_BOOT_COMMAND
           value: /usr/local/bin/reach-selftest
+        # 2026-12-28: the watchdog (PR 282) killed an innocent wrapper at
+        # 410/512 MiB during ordinary startup work (staff aa61e1b9), so the
+        # limit goes to 1Gi and the watchdog's 75% kill line sits at 768 MiB,
+        # well above normal use. Request stays as it is.
         resources:
           requests:
             cpu: 100m
             memory: 128Mi
           limits:
             cpu: 500m
-            memory: 512Mi
+            memory: 1Gi
         # broker-server binds 127.0.0.1 only (binding the pod IP would expose
         # the broker to the cluster network), so an httpGet probe on the pod IP
         # always gets connection refused and the pod never goes Ready. Probe
