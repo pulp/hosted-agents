@@ -765,6 +765,48 @@ class MemoryWatchdogTest(unittest.TestCase):
                          "is still freeing the killed one's memory")
         self.assertEqual(results["hog"]["exit"], 75)
 
+    def test_cooldown_ends_when_reading_falls(self):
+        # The cooldown must end on a low reading once the killed group is
+        # gone: without that reset the first kill's grace window is
+        # inherited by every later hog, giving each of them the whole 3 s to
+        # reach the container limit. Kill one hog, let the reading fall for a
+        # second (so the reset tick runs), start a second hog and push the
+        # reading over the line again: it must be killed within one second,
+        # a fresh grace, not three.
+        self.set_memory(100, 1000)
+        results = {}
+
+        def run(name, tool, argv):
+            results[name] = self.call(tool, argv)
+
+        hog1 = threading.Thread(target=run, args=("hog1", "python3", ["-c", self.HOG]))
+        hog1.start()
+        time.sleep(1.0)  # the first hog is registered and holds its memory
+        self.set_memory(900, 1000)
+        deadline = time.time() + 15
+        while not any(k.startswith("killed-") for k in server_mod._warned):
+            self.assertLess(time.time(), deadline, "the watchdog never killed the first hog")
+            time.sleep(0.02)
+        hog1.join(timeout=60)
+        # A second hog starts while the reading is low: its ticks reset the
+        # cooldown (killed group gone, reading under the line), which is what
+        # the fix is for. Without the reset this stays at the first hog's
+        # pgid until the grace expiry.
+        self.set_memory(100, 1000)
+        hog2 = threading.Thread(target=run, args=("hog2", "python3", ["-c", self.HOG]))
+        hog2.start()
+        time.sleep(1.0)  # the second hog is registered and the low reading resets
+        self.assertIsNone(server_mod._cooldown["pgid"],
+                          "a low reading with the killed group gone must reset the cooldown")
+        self.set_memory(900, 1000)
+        t_kill = time.time()
+        hog2.join(timeout=60)
+        self.assertFalse(hog2.is_alive(), "the second hog call never returned")
+        self.assertEqual(results["hog2"]["exit"], 75)
+        self.assertLess(time.time() - t_kill, 1.0,
+                        "the second hog must be killed in under 1 s, not a "
+                        "stale 3 s grace")
+
     def test_garbage_cgroup_value_then_valid_still_kills(self):
         # A memory.max that reads as garbage (half written, torn read) raises
         # ValueError, not OSError. One odd read must not end the guard: it is

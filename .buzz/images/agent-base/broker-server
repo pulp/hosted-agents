@@ -105,8 +105,10 @@ MEM_KILL_FRACTION = float(os.environ.get("BROKER_MEM_KILL_FRACTION", "0.75"))
 # teardown, page reclaim), and the cgroup reading can still be over the line
 # on the very next tick. While the cooldown holds, no other child is killed:
 # first wait for the killed group to disappear from /proc, then give the
-# reading up to MEM_KILL_GRACE seconds to fall below the line. Only a reading
-# still over the line after the grace expires may kill the next child.
+# reading up to MEM_KILL_GRACE seconds to fall below the line. A reading that
+# falls below the line ends the cooldown at once (the group is already gone),
+# and only a reading still over the line after the grace expires may kill the
+# next child.
 MEM_KILL_GRACE = float(os.environ.get("BROKER_MEM_KILL_GRACE", "3"))
 # Exit code for a call the watchdog stopped, and the message that goes with
 # it: the caller must read less, not retry the same thing.
@@ -227,6 +229,15 @@ def _memory_watchdog():
                 continue
             anon, limit = reading
             if anon <= limit * MEM_KILL_FRACTION:
+                # Under the line: a cooldown whose killed group is gone is
+                # over (the memory it was waiting on has fallen), so the next
+                # hog starts a fresh grace window instead of inheriting this
+                # one. This is the only place a cooldown ends on a low
+                # reading: this early branch runs before the block below, so
+                # a reset there would be unreachable.
+                if (_cooldown["pgid"] is not None
+                        and not _group_pids(_cooldown["pgid"])):
+                    _cooldown.update(pgid=None, deadline=0.0)
                 continue
             # Over the line. If a kill happened recently, first let the kernel
             # finish freeing that memory before considering another: the
@@ -237,9 +248,6 @@ def _memory_watchdog():
                     continue  # the killed group is not gone yet
                 if not _cooldown["deadline"]:
                     _cooldown["deadline"] = time.time() + MEM_KILL_GRACE
-                if anon <= limit * MEM_KILL_FRACTION:
-                    _cooldown.update(pgid=None, deadline=0.0)
-                    continue
                 if time.time() < _cooldown["deadline"]:
                     continue  # still over the line inside the grace window
                 _cooldown.update(pgid=None, deadline=0.0)
