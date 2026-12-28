@@ -95,10 +95,13 @@ def value_hash(value):
 
 def post(content):
     """One channel post mentioning Brian's Claude, signed as this pod's agent."""
-    cmd = ["buzz", "messages", "send", "--channel", STAFF_CHANNEL, "--content", content]
+    # The note rides on stdin (--content -): the posting wrapper in the
+    # image refuses message text as a command-line argument (staff
+    # ccc4ce14, 2026-12-28).
+    cmd = ["buzz", "messages", "send", "--channel", STAFF_CHANNEL, "--content", "-"]
     if MENTION:
         cmd += ["--mention", MENTION]
-    proc = subprocess.run(cmd, capture_output=True, text=True)
+    proc = subprocess.run(cmd, capture_output=True, text=True, input=content)
     ok = proc.returncode == 0 and '"accepted":true' in proc.stdout
     if not ok:
         print(f"leak-alarm: post failed: {proc.stderr.strip() or proc.stdout.strip()}",

@@ -53,6 +53,10 @@
 # that makes gh read a file there could point it at them (--body-file,
 # --notes-file and their -F shorthand on issue, pr and release commands,
 # --input, an @file value in -F/--field, release upload assets and the
+# Inline body text is refused (staff ccc4ce14, 2026-12-28): --body/-b and
+# --notes never take their text as a command-line argument, because a
+# shell expands double-quoted text before this stub runs. The error names
+# the --body-file - / --notes-file - form that passes.
 # like). gh-file-args rewrites every file-reading argument in both paths:
 # the session side reads the file, screens it and forwards its content
 # (--input and the body files as "-" on stdin, an @file field value inlined

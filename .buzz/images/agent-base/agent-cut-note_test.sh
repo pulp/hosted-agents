@@ -27,6 +27,7 @@ ROOT=8b83cbc7041a57a77d60dd094f8281de39702d14ac27a978a4b550cf9dba4d44
 cat > "$W/bin/buzz" <<'EOF'
 #!/bin/bash
 echo "$@" >> "$OUT/args"
+cat >> "$OUT/args"
 [ -e "$OUT/fail" ] && exit 1
 EOF
 chmod +x "$W/bin/buzz"
@@ -73,7 +74,7 @@ printf '%s\n' "turn starting for channel $CH (conversation)" > "$W/turns.log"
 : > "$OUT/args"
 agent-cut-note "$W/turns.log" "$W/cfg" > "$OUT/log" 2>&1
 check "a conversation turn posts with no reply-to" \
-  "grep -q -- '--channel $CH --content' \"\$OUT/args\" && ! grep -q reply-to \"\$OUT/args\""
+  "grep -q -- '--channel $CH' \"\$OUT/args\" && grep -q -- '--content -' \"\$OUT/args\" && ! grep -q reply-to \"\$OUT/args\""
 
 # A thread root no transcript matches falls back to a top-level post.
 printf '%s\n' "turn starting for channel $CH (thread:deadbeef)" > "$W/turns.log"

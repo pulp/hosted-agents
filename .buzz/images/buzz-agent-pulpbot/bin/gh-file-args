@@ -26,6 +26,16 @@ read them:
     repo deploy-key add take positional file paths: refused outright,
     except a single "-" for ssh-key add, which is the stdin channel.
 
+Inline body text is refused outright in both modes (staff ccc4ce14,
+2026-12-28): --body/-b and --notes on gh, --description/-d and
+--message/-m on glab never accept their text as a command-line argument,
+because a shell expands double-quoted text before this wrapper runs, so
+`...` and $(...) inside it execute as commands. The error names the form
+that passes: --body-file - / --notes-file - / a session file on gh; on
+glab, whose mr create and mr comment have no file-reading flag, the body
+goes through glab api --input - as JSON. gh label create --description is
+a short label annotation, not a body, and stays inline.
+
 session mode ("gh-file-args session <gh args...>" or
 "gh-file-args glab-session <glab args...>", run in the session container):
 the named file is read here, the argument becomes "-" and the content is
@@ -61,6 +71,14 @@ TOOLS = {
         "api_cmds": {"api", "graphql"},
         # Long flags outside api whose value names a file ("-": stdin).
         "body_long": {"--body-file", "--notes-file", "--input"},
+        # Body text as a CLI argument is refused outright (staff
+        # ccc4ce14, 2026-12-28): a shell expands double-quoted text
+        # before this wrapper runs, so `...` and $(...) in it execute.
+        # --body-file / --notes-file ("-" for stdin, or a session file)
+        # are the only body routes. gh label create --description is a
+        # short label annotation, not a body, and stays inline.
+        "text_long": {"--body", "--notes"},
+        "text_shorts": set("b"),
         # Short flags that take a value, per command family, so a bundled
         # -F is told apart from -F as another flag's attached value
         # (-bF is --body F).
@@ -78,6 +96,12 @@ TOOLS = {
     "glab": {
         "api_cmds": {"api"},
         "body_long": set(),
+        # Body text as a CLI argument is refused outright (staff
+        # ccc4ce14, 2026-12-28). glab 1.58 has no file-reading flag on
+        # mr create / mr comment, so the stdin route is glab api
+        # --input - with the body as JSON.
+        "text_long": {"--description", "--message"},
+        "text_shorts": set("dm"),
         "value_shorts": {},
         "bool_shorts": {},
     },
@@ -542,6 +566,29 @@ class Rewriter:
                 self.captured = f.name
         return self.captured
 
+    def refuse_text(self, flag, cmd):
+        """One body-text flag (--body, --notes, --description, --message
+        and their shorts): its value is refused as a CLI argument, in
+        both modes, with the form that passes (staff ccc4ce14,
+        2026-12-28)."""
+        if self.tool == "glab":
+            refuse(
+                f"glab {cmd}: {flag} refuses body text as a command-line "
+                "argument: a shell expands double-quoted text before this "
+                "wrapper runs, so `...` and $(...) in it execute as commands "
+                "(staff ccc4ce14, 2026-12-28). glab has no file-reading flag "
+                "here; pass the body as JSON on stdin with "
+                "glab api --input - instead")
+        file_flag = {"--body": "--body-file", "--notes": "--notes-file",
+                     "-b": "--body-file"}[flag]
+        refuse(
+            f"{self.tool} {cmd}: {flag} refuses body text as a command-line "
+            "argument: a shell expands double-quoted text before this "
+            "wrapper runs, so `...` and $(...) in it execute as commands "
+            f"(staff ccc4ce14, 2026-12-28). Use {file_flag} - with the body "
+            f"on stdin (printf '%s\\n' \"$body\" | {self.tool} {cmd} ... "
+            f"{file_flag} -), or {file_flag} <file>")
+
     def body_value(self, val, flag):
         """One --input / --body-file / --notes-file / -F value outside
         api: it names a file, or is - for stdin."""
@@ -626,6 +673,12 @@ class Rewriter:
                         v = next_value(argv, i, flag)
                         i += 1
                         self.body_value(v, flag)
+                elif not api and flag in self.cfg["text_long"]:
+                    # Consume the value so a lone flag at argv's end is
+                    # this refusal, not a misparse of the next token.
+                    if not eq:
+                        next_value(argv, i, flag)
+                    self.refuse_text(flag, cmd)
                 elif (self.tool == "glab" and not api
                       and (flag.endswith("-file") or flag == "--input")):
                     # glab commands outside api have no file flags in 1.58
@@ -685,6 +738,14 @@ class Rewriter:
                 # broker mode too) refuses unknown api flags itself.
                 out.append(a)
                 return 0
+            if c in self.cfg["text_shorts"]:
+                # -b (gh), -d/-m (glab): body text, refused inline in
+                # both modes (staff ccc4ce14, 2026-12-28). An attached
+                # rest-of-bundle is the value; otherwise the next token
+                # is, so it is consumed either way.
+                if not rest:
+                    next_value(argv, i, a)
+                self.refuse_text("-" + c, cmd)
             if c == "F":
                 out.append(tok)
                 if rest:
@@ -829,9 +890,23 @@ def self_test():
               ["release", "create", "v1", "--notes-file", "-"], want_stdin=body)
         check(["release", "create", "v1", "-F", body], False,
               ["release", "create", "v1", "-F", "-"], want_stdin=body)
-        # -bF is --body F, not a body file: it passes through untouched.
-        check(["pr", "create", "-bF", "-t", "x"], False,
-              ["pr", "create", "-bF", "-t", "x"], want_stdin=None)
+        # -bF is --body F: inline body text, refused (staff ccc4ce14).
+        check(["pr", "create", "-bF", "-t", "x"], False, None,
+              must_refuse=True)
+        # Inline body text is refused in both modes, long, attached and
+        # short (staff ccc4ce14, 2026-12-28): a shell expands
+        # double-quoted text before the wrapper runs.
+        for argv in (["issue", "comment", "7", "--body", "hello"],
+                     ["issue", "comment", "7", "--body=hello"],
+                     ["issue", "comment", "7", "-b", "hello"],
+                     ["pr", "create", "-t", "t", "--body", "hello"],
+                     ["release", "create", "v1", "--notes", "hello"],
+                     ["release", "edit", "v1", "--notes=hello"]):
+            for broker in (False, True):
+                check(list(argv), broker, None, must_refuse=True)
+        # The file forms still pass.
+        check(["issue", "comment", "7", "--body-file", "-"], False,
+              ["issue", "comment", "7", "--body-file", "-"], want_stdin=None)
         # Session: only one file argument fits stdin.
         check(["issue", "comment", "7", "--body-file", body, "--body-file", body],
               False, None, must_refuse=True)
@@ -909,6 +984,14 @@ def self_test():
                ["api", "graphql", "--raw-field", "query=" + gql_content])
         gcheck(["api", "-f", "body=@decko thanks"], False,
                ["api", "-f", "body=@decko thanks"])
+        # glab: inline description/message refused in both modes.
+        for argv in (["mr", "create", "-d", "y"],
+                     ["mr", "create", "--description", "y"],
+                     ["mr", "create", "--description=y"],
+                     ["mr", "note", "-m", "hello"],
+                     ["mr", "update", "--description", "y"]):
+            for broker in (False, True):
+                gcheck(list(argv), broker, None, must_refuse=True)
         # glab mr create and issue create have no file flags: a file-shaped
         # flag on them is refused, not passed to glab in the broker.
         gcheck(["mr", "create", "--body-file", body], False, None,

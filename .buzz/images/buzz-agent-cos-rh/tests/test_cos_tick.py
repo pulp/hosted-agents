@@ -87,11 +87,13 @@ class Fake:
             return f"pubkey: {PB}\n"
         raise t.urllib.error.HTTPError(path, 404, "no", {}, None)
 
-    def call(self, *args):
+    def call(self, *args, input=None):
         if args[:2] == ("messages", "thread"):
             return self.threads[args[args.index("--event") + 1]]
         if args[:2] == ("messages", "send"):
-            self.sent.append(args)
+            # The message text rides on stdin (--content -), so record the
+            # argv and the input together (staff ccc4ce14, 2026-12-28).
+            self.sent.append((args, input))
             return {"accepted": True}
         raise AssertionError(args)
 
@@ -134,14 +136,14 @@ class Tick(unittest.TestCase):
         return r, [r, *more]
 
     def sent_content(self, fake):
-        return fake.sent[-1][fake.sent[-1].index("--content") + 1]
+        return fake.sent[-1][1]
 
     def test_a_quiet_agent_promise_is_cos_rhs_first_then_brians_claude_a_day_later(self):
         r, th = self.thread(PB, NOW - 5 * H)
         fake = Fake({r["id"]: th}, promises(pb_line(r)))
         out = self.tick(fake, NOW)
         self.assertEqual(len(fake.sent), 1)
-        self.assertNotIn("--mention", fake.sent[0])  # cos-rh is the tick's own key: a brief line, not a mention
+        self.assertNotIn("--mention", fake.sent[0][0])  # cos-rh is the tick's own key: a brief line, not a mention
         self.assertIn(f"Stalled promise: pulpbot's {r['id'][:8]}", out)
         self.assertTrue(self.sent_content(fake).startswith(f"stalled: pulpbot {r['id'][:8]} "))
         th.append(ev(None, COS, NOW, self.sent_content(fake)))
@@ -150,7 +152,7 @@ class Tick(unittest.TestCase):
         self.assertEqual(fake.sent, [])  # once per step
         self.tick(fake, NOW + 25 * H)
         self.assertEqual(len(fake.sent), 1)
-        self.assertEqual(fake.sent[0][fake.sent[0].index("--mention") + 1], BC)
+        self.assertEqual(fake.sent[0][0][fake.sent[0][0].index("--mention") + 1], BC)
         th.append(ev(None, COS, NOW + 25 * H, self.sent_content(fake)))
         fake.sent.clear()
         self.tick(fake, NOW + 80 * H)
@@ -162,13 +164,13 @@ class Tick(unittest.TestCase):
         fake = Fake({r["id"]: th}, promises(pb_line(r)))
         self.tick(fake, NOW)
         self.assertEqual(len(fake.sent), 1)
-        self.assertNotIn("--mention", fake.sent[0])  # still step one, to cos-rh
+        self.assertNotIn("--mention", fake.sent[0][0])  # still step one, to cos-rh
 
     def test_cos_rhs_own_quiet_promise_goes_to_brians_claude(self):
         r, th = self.thread(COS, NOW - 5 * H)
         fake = Fake({r["id"]: th}, promises(cos_line(r)))
         out = self.tick(fake, NOW)
-        self.assertEqual(fake.sent[0][fake.sent[0].index("--mention") + 1], BC)
+        self.assertEqual(fake.sent[0][0][fake.sent[0][0].index("--mention") + 1], BC)
         self.assertIn(f"Stalled promise: your {r['id'][:8]}", out)
 
     def test_no_mention_ever_names_a_person(self):
@@ -177,10 +179,10 @@ class Tick(unittest.TestCase):
         fake = Fake({r1["id"]: th1, r2["id"]: th2}, promises(pb_line(r1), cos_line(r2)))
         for h in range(0, 200, 6):
             self.tick(fake, NOW + h * H)
-            for a in fake.sent:
+            for a, text in fake.sent:
                 if "--mention" in a:
                     self.assertNotIn(a[a.index("--mention") + 1], PEOPLE_KEYS)
-                fake.threads[a[a.index("--reply-to") + 1]].append(ev(None, COS, NOW + h * H, a[a.index("--content") + 1]))
+                fake.threads[a[a.index("--reply-to") + 1]].append(ev(None, COS, NOW + h * H, text))
             fake.sent.clear()
 
     def test_the_owner_posting_or_a_block_or_verified_holds_it(self):

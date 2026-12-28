@@ -92,8 +92,8 @@ def gh_file(path):
         return r.read().decode()
 
 
-def buzz(*args):
-    p = subprocess.run(["buzz", *args], capture_output=True, text=True, timeout=120)
+def buzz(*args, input=None):
+    p = subprocess.run(["buzz", *args], capture_output=True, text=True, timeout=120, input=input)
     if p.returncode != 0:
         raise RuntimeError(f"buzz {args[0]} {args[1] if len(args) > 1 else ''}: exit {p.returncode}: {p.stderr.strip()[:200]}")
     return json.loads(p.stdout) if p.stdout.strip() else None
@@ -375,12 +375,15 @@ def run(now=None, read_file=gh_file, call=buzz):
                 except (RuntimeError, ValueError, OSError, subprocess.SubprocessError) as e:
                     print(f"cos-tick: thread {ln['root'][:8]}: {str(e)[:200]}", file=sys.stderr)
         for ln, target, hours, step in plan(org, lines, threads, me, now, memo(verify_event)):
+            # The reminder text rides on stdin (--content -): the posting
+            # wrapper in the image refuses message text as a command-line
+            # argument (staff ccc4ce14, 2026-12-28).
             args = ["messages", "send", "--channel", ln["channel"], "--reply-to", ln["root"],
-                    "--content", text_for(ln, target, hours)]
+                    "--content", "-"]
             if target != COS and org.get(target, (None,))[0]:
                 args += ["--mention", org[target][0]]
             try:
-                call(*args)
+                call(*args, input=text_for(ln, target, hours))
             except (RuntimeError, ValueError, OSError, subprocess.SubprocessError) as e:
                 failed(state, f"post in {ln['root'][:8]}", e, now, brief)
                 continue

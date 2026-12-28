@@ -152,8 +152,11 @@ def git_branch(worktree: str) -> str:
     return r.stdout.strip() if r.returncode == 0 else ""
 
 
-def send(*args: str) -> None:
-    cmd = ["buzz", "messages", "send", *args]
+def send(*args: str, content: str) -> None:
+    # The note rides on stdin (--content -): the posting wrapper in the
+    # image refuses message text as a command-line argument (staff
+    # ccc4ce14, 2026-12-28).
+    cmd = ["buzz", "messages", "send", *args, "--content", "-"]
     # buzz runs in its own process group: on timeout the whole group is killed,
     # so a child buzz spawned that still holds the output pipe cannot leave the
     # drain reading it forever (a stopping container must not hang on the
@@ -161,13 +164,13 @@ def send(*args: str) -> None:
     try:
         p = subprocess.Popen(
             cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-            stdin=subprocess.DEVNULL, text=True, start_new_session=True,
+            stdin=subprocess.PIPE, text=True, start_new_session=True,
         )
     except OSError as e:
         print(f"agent-cut-note: could not run {' '.join(cmd)}: {e}", flush=True)
         return
     try:
-        out, err = p.communicate(timeout=float(os.environ.get("AGENT_CUT_NOTE_SEND_SECONDS", 30)))
+        out, err = p.communicate(input=content, timeout=float(os.environ.get("AGENT_CUT_NOTE_SEND_SECONDS", 30)))
     except subprocess.TimeoutExpired:
         try:
             os.killpg(p.pid, signal.SIGKILL)
@@ -226,21 +229,21 @@ def main() -> int:
                 "runtime, before I could reply. I pick it up where it stopped on the new "
                 f"pod and answer here ({where}); no need to re-ask."
             )
-            send("--channel", channel, "--reply-to", root, "--content", note, *mention)
+            send("--channel", channel, "--reply-to", root, *mention, content=note)
         elif root8:
             note = (
                 f"{me}a turn I was running in thread {root8}… was cut off mid work by a "
                 "restart of my runtime, before I could reply. I pick it up on the new pod "
                 f"({where}); if it was yours and still matters, no need to re-ask."
             )
-            send("--channel", channel, "--content", note, *mention)
+            send("--channel", channel, *mention, content=note)
         else:
             note = (
                 f"{me}my turn in this conversation was cut off mid work by a restart of "
                 "my runtime, before I could reply. I pick it up where it stopped on the "
                 f"new pod ({where}); no need to re-ask."
             )
-            send("--channel", channel, "--content", note, *mention)
+            send("--channel", channel, *mention, content=note)
     return 0
 
 

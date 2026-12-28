@@ -1,0 +1,96 @@
+#!/usr/bin/env python3
+"""buzz: the posting wrapper every agent's messages go through (Brian's
+Claude, staff ccc4ce14, 2026-12-28).
+
+On 2026-12-28 alcove-dev posted a message whose text sat in double quotes
+on a session's command line, so the shell ran the parts in backticks and
+the channel got about 2,000 lines of output. Only file names leaked that
+time; the same slip can post an environment with tokens in it. The
+heredoc/pipe form was always the safe one, but nothing enforced it, so the
+image now shadows the real buzz binary with this shim, which refuses
+message text as a command-line argument and names the stdin form:
+
+  buzz messages send ... --content - <<'MSG'
+  ...message text...
+  MSG
+  buzz messages send ... --content - < message.txt
+
+The same rule covers every flag whose value is free text a shell could
+expand before the CLI runs: messages send/edit --content, messages
+send-diff --diff, agents draft-create/draft-update --system-prompt. A
+value of "-" (the CLI's own stdin marker) is the only argument form that
+passes. Everything else execs the real binary untouched, so reads,
+searches and every other subcommand cost one extra python startup and
+nothing else.
+
+This is a habit guard, not a security boundary: the real binary stays
+callable as sprig, and a session that insists on quoting text can reach
+it. The point is that the accidental form fails loudly at the CLI the
+session actually types, with the right form in the error, instead of
+posting whatever the shell expanded.
+"""
+import os
+import sys
+
+# The real binary (the shim shadows the buzz symlink the sprig image
+# installs). BUZZ_REAL_BIN exists for the self test, which points it at a
+# stub; in the image it is always sprig.
+REAL_BIN = os.environ.get("BUZZ_REAL_BIN", "/usr/local/bin/sprig")
+
+# flag -> the stdin form its error names. The flag, not the subcommand,
+# decides: no other subcommand takes these flags, so a whole-argv scan
+# cannot misfire on a command that means something else by them.
+SCREEN = {
+    "--content": "buzz messages send --channel <uuid> --reply-to <root> --content - <<'MSG'\n"
+                 "...message text...\n"
+                 "MSG\n"
+                 "or from a file: buzz messages send ... --content - < message.txt",
+    "--diff": "buzz messages send-diff --channel <uuid> --content - --diff - < patch.diff",
+    "--system-prompt": "buzz agents draft-create --channel <uuid> --display-name <name> "
+                       "--system-prompt - <<'MSG'\n"
+                       "...instructions...\n"
+                       "MSG",
+}
+# The =-attached spellings of the same flags.
+SCREEN_EQ = {f"{k}=": v for k, v in SCREEN.items()}
+
+
+def offending(argv):
+    """The first inline text argument as (flag, how_to_do_it_right), or
+    None when every text flag carries "-", the stdin marker. A flag with
+    no value at all is left for the real CLI to error on: nothing has
+    been expanded into it."""
+    i = 0
+    while i < len(argv):
+        a = argv[i]
+        if a in SCREEN:
+            if i + 1 < len(argv) and argv[i + 1] != "-":
+                return a, SCREEN[a]
+            i += 2
+            continue
+        for prefix, help_text in SCREEN_EQ.items():
+            if a.startswith(prefix) and a != prefix + "-":
+                return a, help_text
+        i += 1
+    return None
+
+
+def main():
+    hit = offending(sys.argv[1:])
+    if hit:
+        flag, right = hit
+        print(f"buzz: {flag} refuses its text as a command-line argument: a shell "
+              "expands double-quoted text before buzz runs, so `...` and $(...) in "
+              "it execute as commands (staff ccc4ce14, 2026-12-28).\n"
+              f"Pass the text on stdin or from a file instead:\n  {right}",
+              file=sys.stderr)
+        return 2
+    try:
+        os.execv(REAL_BIN, ["buzz"] + sys.argv[1:])
+    except OSError as e:
+        print(f"buzz: cannot exec {REAL_BIN}: {e}", file=sys.stderr)
+        return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())

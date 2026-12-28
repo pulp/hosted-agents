@@ -37,6 +37,16 @@ COPY agent-stop-hold /usr/local/bin/agent-stop-hold
 # the heartbeat gate's check, and promise-heartbeat.md the prompt of a check-only heartbeat.
 COPY ask wait-for promise-check agent-cut-note agent-cut-resume /usr/local/bin/
 COPY promise-heartbeat.md /opt/agent/promise-heartbeat.md
+# The posting wrapper (staff ccc4ce14, 2026-12-28): buzz text comes only
+# from stdin, never as a command-line argument a shell could expand. The
+# shim shadows the sprig image's buzz symlink and execs sprig for
+# everything else (see the script's docstring).
+# COPY would follow the sprig image's /usr/local/bin/buzz symlink and
+# overwrite sprig itself, so the shim lands beside it and mv (which
+# replaces the symlink) puts it where PATH finds it.
+COPY buzz /usr/local/bin/buzz-posting-shim
+RUN mv /usr/local/bin/buzz-posting-shim /usr/local/bin/buzz \
+ && chmod 755 /usr/local/bin/buzz
 # The secret-broker machinery (leak-proofing, 2026-12-14): the session container's
 # wrapper stubs exec broker-client, which forwards to the secret-broker sidecar
 # (broker-start entrypoint: broker-server plus the leak-alarm) running the same
