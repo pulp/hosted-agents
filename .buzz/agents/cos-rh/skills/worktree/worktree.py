@@ -5,12 +5,16 @@ Every session works in its own worktree; this tool creates them and keeps
 them from piling up. `new` prunes first, then creates the worktree.
 
 Removes a worktree only when all of these hold:
+  - it has not been used in the last 24 hours (newest mtime of its git
+    dir's HEAD, index and logs/HEAD);
   - its working tree is clean (no uncommitted or untracked files);
   - its branch tip is exactly the head of a PR that was merged or closed
     on GitHub, or the tip is already reachable from origin/main.
 
 Everything else is left alone and listed with the reason. Branches are
-never deleted; only the worktree directories go.
+never deleted; only the worktree directories go. Sessions run side by
+side, so the recency guard is what keeps one session's fresh worktree
+(made by another session's `new`) from being pruned minutes later.
 
 Usage:
   worktree.py prune [--apply]   # default is a dry run
@@ -21,8 +25,10 @@ import os
 import re
 import subprocess
 import sys
+import time
 
-REPO = "/state/repos/hosted-agents"
+REPO = os.environ.get("HOSTED_AGENTS_REPO", "/state/repos/hosted-agents")
+RECENT_SECONDS = 24 * 3600
 
 
 def git(args, cwd=None):
@@ -47,13 +53,19 @@ def gh_page(page):
 
 
 def load_pr_map():
-    """head ref -> newest (number, state, merged_at, head_sha)"""
+    """head ref -> newest (number, state, merged_at, head_sha)
+
+    Pages come newest-first, so the first PR seen for a branch name is the
+    newest one; a branch reused by a later PR must not shadow it.
+    """
     m = {}
     page = 1
     while True:
         data = gh_page(page)
         for p in data:
-            m[p["head"]["ref"]] = (p["number"], p["state"], p["merged_at"], p["head"]["sha"])
+            ref = p["head"]["ref"]
+            if ref not in m:
+                m[ref] = (p["number"], p["state"], p["merged_at"], p["head"]["sha"])
         if len(data) < 100:
             return m
         page += 1
@@ -73,6 +85,33 @@ def worktree_entries():
     if cur:
         entries.append(cur)
     return entries
+
+
+def last_used(wt):
+    """Newest mtime of the worktree's git dir HEAD, index and logs/HEAD.
+
+    Returns seconds since that newest mtime, or None when the git dir
+    cannot be read (nothing to go on; never treat that as long-unused).
+    """
+    r = git(["rev-parse", "--git-dir"], cwd=wt)
+    if r.returncode != 0:
+        return None
+    gd = r.stdout.strip()
+    if not os.path.isabs(gd):
+        gd = os.path.join(wt, gd)
+    times = []
+    for rel in ("HEAD", "index", os.path.join("logs", "HEAD")):
+        p = os.path.join(gd, rel)
+        if os.path.exists(p):
+            times.append(os.path.getmtime(p))
+    if not times:
+        return None
+    return time.time() - max(times)
+
+
+def fmt_age(secs):
+    h, m = int(secs // 3600), int((secs % 3600) // 60)
+    return f"{h}h {m}m ago" if h else f"{m}m ago"
 
 
 def prune(apply):
@@ -97,7 +136,19 @@ def prune(apply):
         tip = e.get("HEAD")
         label = f"{ref}@{tip[:12]}" if ref else f"detached {tip[:12]}"
 
-        if git(["status", "--porcelain"], cwd=wt).stdout.strip():
+        age = last_used(wt)
+        if age is not None and age < RECENT_SECONDS:
+            kept.append((wt, f"used {fmt_age(age)}, inside 24h ({label})"))
+            continue
+
+        # GIT_OPTIONAL_LOCKS=0: status must not refresh the index, or every
+        # prune run would reset the 24h recency clock on the worktrees it
+        # inspects and nothing would ever age out.
+        r = subprocess.run(
+            ["git", "status", "--porcelain"], cwd=wt, capture_output=True,
+            text=True, env={**os.environ, "GIT_OPTIONAL_LOCKS": "0"},
+        )
+        if r.stdout.strip():
             kept.append((wt, f"uncommitted/untracked files ({label})"))
             continue
 
@@ -151,7 +202,7 @@ def new(name):
     if git(["rev-parse", "--verify", branch]).returncode == 0:
         die(f"branch already exists: {branch}")
 
-    print("pruning merged, clean worktrees first:")
+    print("pruning stale (24h+), clean, settled worktrees first:")
     prune(apply=True)
 
     git(["fetch", "--quiet", "origin"])
