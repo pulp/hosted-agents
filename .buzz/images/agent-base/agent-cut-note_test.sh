@@ -118,6 +118,11 @@ EOF
 chmod +x "$W/bin/buzz"
 rm -f "$OUT/fail"
 export AGENT_CUT_NOTE_SEND_SECONDS=2
+# Only this section's record may be in the dir when it is checked: earlier
+# sections leave theirs behind, and records named <epoch>-1.json overwrite
+# each other when two sections share a second, so the glob below matched a
+# file count that changed with timing (flaky red on 3 of 4 local runs).
+rm -rf "$AGENT_RESTART_DIR/cut-turns"
 printf '%s\n' "turn starting for channel $CH (conversation)" > "$W/turns.log"
 : > "$OUT/args"
 start=$(date +%s)
