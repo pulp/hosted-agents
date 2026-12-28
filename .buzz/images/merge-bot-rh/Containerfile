@@ -1,8 +1,7 @@
 # merge-bot-rh: merges the Pulp team's Buzz agent pull requests by code. buzz-sprig gives the buzz CLI it reads
-# review lines with. Built from sprig-rh (block/buzz 16eb0b66 plus the carried patches), the same digest
-# agent-base builds from, because upstream removed ghcr.io/block/buzz-sprig on 2026-12-10 (PR 10347) and
-# the retired image could disappear. Bump the digest deliberately with agent-base's.
-FROM ghcr.io/pulp/sprig-rh@sha256:99ed33c2027f20266ed7a61f1b53c939386c7928411f0402f2ddd9fb6e007da8
+# review lines with. Built from sprig-rh (the bmbouter/buzz fork f9205d07 with the carried patches), the same
+# digest agent-base builds from. Bump the digest deliberately with agent-base's.
+FROM ghcr.io/pulp/sprig-rh@sha256:ffaf58c016780b8baec04df97dff24926c86a31b026f9ce1a9e84bcce3e67039
 LABEL org.opencontainers.image.source=https://github.com/pulp/hosted-agents
 USER root
 RUN apk add --no-cache git python3 py3-yaml ca-certificates tzdata
