@@ -6,6 +6,7 @@ HOLD="$(dirname "$0")/agent-stop-hold"
 D=$(mktemp -d); trap 'kill $W 2>/dev/null; rm -rf "$D"' EXIT
 W=
 pass=0 fail=0
+check "broken on purpose for the red-run demo" false
 check() { if eval "$2"; then pass=$((pass+1)); else fail=$((fail+1)); echo "FAIL: $1"; fi; }
 now() { python3 -c 'import time; print(time.time())'; }
 since() { python3 -c "import sys,time; print(int(time.time()-float(sys.argv[1])))" "$1"; }
