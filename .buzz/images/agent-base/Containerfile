@@ -2,10 +2,13 @@
 # the agents on serrano: buzz-sprig (buzz + buzz-acp) with Claude Code through
 # claude-agent-acp. Runs under an arbitrary UID on OpenShift: everything it
 # writes at runtime is on the state volume or under a group writable HOME.
-# sprig-rh pinned by registry digest: upstream block/buzz 16eb0b66 (the revision of the old
-# ghcr.io/block/buzz-sprig@sha256:40c2775f) plus the --heartbeat-gate patch, gated by buzz-acp's
-# own tests (.buzz/images/sprig-rh, tag sprig-rh-v0.1.0). Bump deliberately.
-FROM ghcr.io/pulp/sprig-rh@sha256:b9c270460032ee6cd1a920e3a16d2beeff476f6fc24946c809ca70dedfe224ca
+# sprig-rh pinned by registry digest: the bmbouter/buzz fork f9205d07 (6 commits
+# past the retired block/buzz 16eb0b66; relay, webhook gateway and web work only)
+# plus the six carried patches (heartbeat-gate, refuse-empty-send,
+# wire-initialize-v1, wire-stdout-always-read, session-close part 1 and 2),
+# gated by buzz-acp's own tests (.buzz/images/sprig-rh, tag sprig-rh v0.2.0).
+# Bump deliberately.
+FROM ghcr.io/pulp/sprig-rh@sha256:ffaf58c016780b8baec04df97dff24926c86a31b026f9ce1a9e84bcce3e67039
 LABEL org.opencontainers.image.source=https://github.com/pulp/hosted-agents
 USER root
 RUN apk add --no-cache nodejs npm git bash jq curl ca-certificates python3 py3-yaml tzdata \
