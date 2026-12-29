@@ -596,6 +596,177 @@ class TwoApprovals(unittest.TestCase):
                                     " (author: brians-claude)", d["why"])
 
 
+AUTHOR_COUNTS_TYPES = m.load_types(
+    "types:\n"
+    "- name: promoter\n"
+    "  paths: ['.buzz/images/alcove-promoter/**']\n"
+    "  review: {roles: [brian, dkliban, ddebrito, brians-claude, cos-rh], count: 2,\n"
+    "           one_of: [brian, dkliban, ddebrito, brians-claude], author_counts: [cos-rh]}\n")
+
+
+class AuthorCounts(unittest.TestCase):
+    """Brian's decision, 2026-12-29, staff 2cbfa202: when the author's role is in a count type's author_counts
+    and every commit in the pull request carries that role's own agent identity, the author counts as one of
+    the count lines, so one approver line merges. The shared hosted-pulp-bot login alone never satisfies the
+    identity check, a fork never reduces, the author's own line still never counts, and an author whose role
+    the type does not name keeps the full count."""
+
+    def d(self, events, author="hosted-pulp-bot", agent=frozenset({"cos-rh"}), **kw):
+        p = pr(author=author, **kw)
+        reviews = m.counted_reviews(events, "pulp/hosted-agents", p["number"], p["head"], ORG, [CH])
+        return m.decide(p, files(".buzz/images/alcove-promoter/promote.go"), AUTHOR_COUNTS_TYPES, ORG, reviews,
+                        commit_agent=lambda: set(agent))
+
+    def test_cos_rh_plus_one_approver_merges(self):
+        for approver in ("brians-claude", "dkliban", "brian", "ddebrito"):
+            d = self.d([review(approver)])
+            self.assertTrue(d["merge"], approver)
+            self.assertEqual([r["role"] for r in d["reviews"]], [approver])
+
+    def test_cos_rh_with_no_line_does_not_merge(self):
+        d = self.d([])
+        self.assertFalse(d["merge"])
+        # No line to reduce against, so the full count is asked for.
+        self.assertIn("needs 2 review lines", " ".join(d["why"]), d["why"])
+
+    def test_cos_rhs_own_line_alone_does_not_merge(self):
+        d = self.d([review("cos-rh")])
+        self.assertFalse(d["merge"])
+        # The reduction still applied (a line exists), so the comment asks for the one line that remains.
+        self.assertIn("needs a review line from brian or dkliban or ddebrito or brians-claude",
+                      " ".join(d["why"]), d["why"])
+
+    def test_a_line_from_a_role_outside_one_of_does_not_merge(self):
+        # one_of survives the reduction: the one remaining line must come from an approver. This fixture
+        # narrows one_of to Brian, so brians-claude's line alone does not complete the reduced count.
+        types = m.load_types(
+            "types:\n"
+            "- name: promoter\n"
+            "  paths: ['.buzz/images/alcove-promoter/**']\n"
+            "  review: {roles: [brian, dkliban, ddebrito, brians-claude, cos-rh], count: 2,\n"
+            "           one_of: [brian], author_counts: [cos-rh]}\n")
+        p = pr()
+        args = ("pulp/hosted-agents", p["number"], p["head"], ORG, [CH])
+        d = m.decide(p, files(".buzz/images/alcove-promoter/promote.go"), types, ORG,
+                     m.counted_reviews([review("brians-claude")], *args),
+                     commit_agent=lambda: {"cos-rh"})
+        self.assertFalse(d["merge"])
+        self.assertTrue(any("one from brian" in w for w in d["why"]), d["why"])
+        d = m.decide(p, files(".buzz/images/alcove-promoter/promote.go"), types, ORG,
+                     m.counted_reviews([review("brians-claude"), review("brian")], *args),
+                     commit_agent=lambda: {"cos-rh"})
+        self.assertTrue(d["merge"], d["why"])
+
+    def test_a_commit_from_another_identity_needs_both_lines(self):
+        for agent in (frozenset(), frozenset({"alcove-dev"})):
+            d = self.d([review("brians-claude")], agent=agent)
+            self.assertFalse(d["merge"])
+            self.assertIn("needs 2 review lines", " ".join(d["why"]), d["why"])
+
+    def test_alcove_dev_plus_one_line_does_not_merge(self):
+        # author_counts names cos-rh only, so another role's clean identity changes nothing.
+        d = self.d([review("brians-claude")], author="alcove-bot", agent=frozenset({"alcove-dev"}))
+        self.assertFalse(d["merge"])
+        self.assertIn("needs 2 review lines", " ".join(d["why"]), d["why"])
+
+    def test_a_fork_never_reduces(self):
+        d = self.d([review("brians-claude")], from_fork=True)
+        self.assertFalse(d["merge"])
+        self.assertIn("needs 2 review lines", " ".join(d["why"]), d["why"])
+
+    def test_without_author_counts_nothing_reduces(self):
+        types = m.load_types("types:\n- name: promoter\n  paths: ['.buzz/images/alcove-promoter/**']\n"
+                             "  review: {roles: [brian, dkliban, ddebrito, brians-claude, cos-rh], count: 2,\n"
+                             "           one_of: [brian, dkliban, ddebrito, brians-claude]}\n")
+        p = pr()
+        d = m.decide(p, files(".buzz/images/alcove-promoter/promote.go"), types, ORG,
+                     m.counted_reviews([review("brians-claude")], "pulp/hosted-agents", p["number"], p["head"],
+                                       ORG, [CH]),
+                     commit_agent=lambda: {"cos-rh"})
+        self.assertFalse(d["merge"])
+
+
+class CommitAgentIdentity(unittest.TestCase):
+    """commit_agent_roles: only a commit whose author and committer email are both <slug>@agents.pulpproject.org
+    carries that agent's identity. The shared hosted-pulp-bot login is not an email domain, so a commit pushed
+    through it never satisfies the check on its own."""
+
+    @staticmethod
+    def commit(author_email, committer_email=None, login=None):
+        c = {"author": {"login": login}, "committer": {"login": login}, "commit": {}}
+        c["commit"]["author"] = {"email": author_email}
+        c["commit"]["committer"] = {"email": committer_email if committer_email is not None else author_email}
+        return c
+
+    def test_both_emails_agent(self):
+        self.assertEqual(m.commit_agent_roles([self.commit("cos-rh@agents.pulpproject.org")]), {"cos-rh"})
+        self.assertEqual(m.commit_agent_roles([self.commit("COS-RH@agents.pulpproject.org")]), {"cos-rh"})
+
+    def test_the_shared_login_alone_is_no_identity(self):
+        self.assertEqual(m.commit_agent_roles(
+            [self.commit("123+hosted-pulp-bot@users.noreply.github.com", login="hosted-pulp-bot")]), set())
+
+    def test_another_committer_breaks_it(self):
+        self.assertEqual(m.commit_agent_roles(
+            [self.commit("cos-rh@agents.pulpproject.org", "alcove-dev@agents.pulpproject.org")]), set())
+
+    def test_every_commit_must_carry_it(self):
+        both = [self.commit("cos-rh@agents.pulpproject.org")] * 2
+        self.assertEqual(m.commit_agent_roles(both), {"cos-rh"})
+        mixed = both + [self.commit("alcove-dev@agents.pulpproject.org")]
+        self.assertEqual(m.commit_agent_roles(mixed), set())
+
+    def test_no_commits_is_no_identity(self):
+        self.assertEqual(m.commit_agent_roles([]), set())
+        self.assertEqual(m.commit_agent_roles(None), set())
+
+
+class AuthorCountsWiring(unittest.TestCase):
+    """decide_one hands decide the pull request's agent identity once a review line exists, so a cos-rh
+    pull request whose every commit is the agent's own merges on one approver line, and the same author
+    pushing through the shared hosted-pulp-bot login alone still needs both lines."""
+
+    def setUp(self):
+        self.comments = []
+        for x in [mock.patch.object(m, "api_paths", return_value=[".buzz/images/alcove-promoter/promote.go"]),
+                  mock.patch.object(m, "changed_files",
+                                    return_value=files(".buzz/images/alcove-promoter/promote.go")),
+                  mock.patch.object(m, "comment_once",
+                                    side_effect=lambda n, h, t: self.comments.append((n, h, t))),
+                  mock.patch.object(m, "merge", side_effect=lambda p, d: self.comments.append(("merge", p["number"])))]:
+            x.start()
+            self.addCleanup(x.stop)
+
+    def run_with_commits(self, commits, events, author="hosted-pulp-bot"):
+        def github(method, path, body=None):
+            if path.startswith(f"/repos/{m.REPO}/commits/{SHA}/check-runs"):
+                return {"check_runs": [{"name": "test", "status": "completed", "conclusion": "success"}]}
+            raise AssertionError(f"unexpected call {method} {path}")
+        with mock.patch.object(m, "github", side_effect=github), \
+             mock.patch.object(m, "github_pages", return_value=commits):
+            m.decide_one(pr(author=author), ORG, [CH], AUTHOR_COUNTS_TYPES, events, True, None)
+
+    @staticmethod
+    def commit(login=None, author_email=None, committer_email=None):
+        c = {"author": {"login": login}, "committer": {"login": None}, "commit": {}}
+        c["commit"]["author"] = {"email": author_email}
+        c["commit"]["committer"] = {"email": committer_email if committer_email is not None else author_email}
+        return c
+
+    def test_one_approver_line_merges_the_agent_identity_pull_request(self):
+        commits = [self.commit(author_email="cos-rh@agents.pulpproject.org")]
+        self.run_with_commits(commits, [review("brians-claude")])
+        self.assertEqual(self.comments[-1][0], "merge")
+
+    def test_the_shared_login_alone_needs_both_lines(self):
+        commits = [self.commit(login="hosted-pulp-bot",
+                               author_email="123+hosted-pulp-bot@users.noreply.github.com",
+                               committer_email="123+hosted-pulp-bot@users.noreply.github.com")]
+        self.run_with_commits(commits, [review("brians-claude")])
+        self.assertEqual(len(self.comments), 1)
+        self.assertIn("needs 2 review lines", self.comments[0][2])
+
+
 def fork_pr(n=7, author="alcove-bot", repo="alcove-bot/hosted-agents", **kw):
     return {"number": n, "author": author, "head": SHA, "draft": False, "base": "main", "head_repo": repo, **kw}
 

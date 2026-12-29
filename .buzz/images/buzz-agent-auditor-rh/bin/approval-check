@@ -464,6 +464,36 @@ def commit_pulls(sha):
     return pulls, None
 
 
+def pr_agent_identity(number, role):
+    """(True, None) when every commit in pull request number carries role's agent identity: both its author
+    and its committer email are <role>@agents.pulpproject.org, the same rule merge_bot_rh.commit_agent_roles
+    applies (Brian's decision, 2026-12-29, staff 2cbfa202); the shared hosted-pulp-bot login alone never
+    satisfies it. (False, None) when a commit does not, (None, why) when GitHub did not answer. Kept in
+    APPROVAL_CACHE per number, like commit_pulls: a merged pull request's commits never change again."""
+    cached = _cache_read(f"prcommits-{number}.json")
+    if isinstance(cached, dict) and isinstance(cached.get("commits"), list):
+        return _commits_all_agent(cached["commits"], role), None
+    data, why = _github_get(f"https://api.github.com/repos/{REVIEW_REPO}/pulls/{number}/commits")
+    if why is not None:
+        return None, why
+    if not isinstance(data, list):
+        return None, "GitHub API: not a list of commits"
+    commits = [{"author": ((c.get("commit") or {}).get("author") or {}).get("email"),
+                "committer": ((c.get("commit") or {}).get("committer") or {}).get("email")}
+               for c in data if isinstance(c, dict)]
+    _cache_write(f"prcommits-{number}.json", {"t": time.time(), "commits": commits})
+    return _commits_all_agent(commits, role), None
+
+
+def _commits_all_agent(commits, role):
+    """Both emails of every commit are the role's agent address; an empty answer is no identity."""
+    email = f"{role}@agents.pulpproject.org"
+    return bool(commits) and all(
+        str((c.get("author") or "")).strip().lower() == email
+        and str((c.get("committer") or "")).strip().lower() == email
+        for c in commits)
+
+
 def bound_author(sha, named, head):
     """(pr, login, None) when GitHub ties squash commit sha to exactly one PR, that PR is the one the commit
     names (named, when it names one) and its head is the reviewed head (head, for a review line); else
@@ -647,7 +677,7 @@ def _inline_value(s, anchors):
 
 
 _TYPE_KEYS = {"name", "paths", "review", "authors", "author_alone", "auto"}
-_REVIEW_KEYS = {"roles", "count", "one_of"}
+_REVIEW_KEYS = {"roles", "count", "one_of", "author_counts"}
 
 
 def _yaml_doc(text):
@@ -743,7 +773,7 @@ def _str_list(v):
 
 
 def parse_change_types(text):
-    """[{"name", "paths", "roles", "count", "one_of", "authors", "author_alone", "auto"}] in file
+    """[{"name", "paths", "roles", "count", "one_of", "author_counts", "authors", "author_alone", "auto"}] in file
     order, or None whenever the file is not the exact shape this parser knows (it fails closed:
     the auto line is then never accepted). The same fields merge_bot_rh.load_types reads, so the
     judge and the bot see one table; its strictness (unknown keys refuse) mirrors load_types, so a
@@ -767,15 +797,16 @@ def parse_change_types(text):
             t[key] = v
         roles = _str_list(review.get("roles") or [])
         one_of = _str_list(review.get("one_of") or [])
+        author_counts = _str_list(review.get("author_counts") or [])
         count = review.get("count") or 1
-        if roles is None or one_of is None or isinstance(count, bool):
+        if roles is None or one_of is None or author_counts is None or isinstance(count, bool):
             return None
         try:
             count = int(count)  # the inline reader keeps scalars as strings, pyyaml's int is matched here
         except (TypeError, ValueError):
             return None
         types.append({"name": t["name"], "paths": [str(p) for p in t.get("paths") or []],
-                      "roles": roles, "count": count, "one_of": one_of,
+                      "roles": roles, "count": count, "one_of": one_of, "author_counts": author_counts,
                       "authors": t["authors"], "author_alone": t["author_alone"], "auto": t["auto"]})
     return types
 
@@ -899,7 +930,9 @@ def typed_review(sha, subject, review_ids, commit_time):
     Mirrors
     merge_bot_rh.decide: every changed file takes the first type whose paths match; a type is
     satisfied by a review line from a role it names, never the author's own role and never one that
-    reports to the author; a count type needs that many distinct roles with one from one_of. The
+    reports to the author; a count type needs that many distinct roles with one from one_of, less one when the
+    author's role is in author_counts and every commit in the pull request carries that role's agent identity
+    (Brian's decision, 2026-12-29, staff 2cbfa202). The
     author's role in a type's auto or author_alone list needs no line for that type, but a landing
     with no valid review event at all is still BAD: line-less merges prove themselves through the
     bot's auto line below, never through a typed pass here."""
@@ -942,19 +975,41 @@ def typed_review(sha, subject, review_ids, commit_time):
         ok = [e for e in events if e["role"] in t["roles"] and e["role"] != author_role
               and e["role"] not in below_author]
         who = author_role or f"login {login} (not on the org chart)"
+        # Brian's decision, 2026-12-29, staff 2cbfa202, as merge_bot_rh.decide applies it: when the author's
+        # role is in the type's author_counts, the pull request is no fork and every commit in it carries that
+        # role's agent identity, the author counts as one of the count lines, so count drops by one; one_of
+        # still applies, so the line that remains comes from an approver. An unreadable pull request is
+        # UNKNOWN, never a reduction the API answer could not prove.
+        count = t["count"]
+        if count > 1 and author_role and author_role in t["author_counts"]:
+            pulls, why_pulls = commit_pulls(sha)
+            if pulls is None:
+                return "UNKNOWN", why_pulls, None
+            merged = [p for p in pulls if p.get("merge_commit_sha") == sha]
+            if len(merged) == 1 and (((merged[0].get("head") or {}).get("repo") or {}).get("full_name")
+                                     == REVIEW_REPO):
+                identity, why_identity = pr_agent_identity(pr, author_role)
+                if why_identity is not None:
+                    return "UNKNOWN", why_identity, None
+                if identity:
+                    count -= 1
         if not t["roles"]:
             missing.append(f"{name}: no review can approve this type")
-        elif t["count"] > 1:
+        elif count > 1:
             distinct = []
             for e in ok:
                 if e["role"] not in [d["role"] for d in distinct]:
                     distinct.append(e)
-            if len(distinct) < t["count"] or (t["one_of"] and not any(e["role"] in t["one_of"] for e in distinct)):
-                missing.append(f"{name}: needs {t['count']} review lines from {t['count']} different roles"
+            if len(distinct) < count or (t["one_of"] and not any(e["role"] in t["one_of"] for e in distinct)):
+                missing.append(f"{name}: needs {count} review lines from {count} different roles"
                                + (f", one from {' or '.join(t['one_of'])}" if t["one_of"] else "")
                                + f" (author: {who})")
             else:
-                counted.extend(distinct[:t["count"]])
+                counted.extend(distinct[:count])
+        elif t["one_of"] and not any(e["role"] in t["one_of"] for e in ok):
+            waiting = [r for r in t["one_of"] if r != author_role and r not in below_author]
+            missing.append(f"{name}: needs a review line from {' or '.join(waiting) or 'no role that may approve it'}"
+                           + f", one from {' or '.join(t['one_of'])} (author: {who})")
         elif not ok:
             missing.append(f"{name}: needs a review line from {' or '.join(t['roles'])} (author: {who})")
         else:

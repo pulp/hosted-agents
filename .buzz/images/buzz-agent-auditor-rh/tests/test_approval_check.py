@@ -1027,6 +1027,108 @@ class TypedReview(Repo):
         self.assertIn("the pull request's author is not bound", why)
 
 
+class AuthorCounts(TypedReview):
+    """Brian's decision, 2026-12-29, staff 2cbfa202, as approval-check mirrors merge_bot_rh.decide: a promoter
+    merge from cos-rh whose every commit carries cos-rh's own agent identity needs one approver line, not two.
+    The shared hosted-pulp-bot login alone is no identity, a fork never reduces, cos-rh's own line still never
+    counts, another author never reduces, and an unreadable pull request is UNKNOWN, never a quiet reduction."""
+
+    PROMOTER_REVIEW = "review: {roles: *definition_reviewers, count: 2, one_of: *approvers}"
+
+    def setUp(self):
+        super().setUp()
+        cfg = self.r / ".buzz/config/merge-bot/change-types.yaml"
+        cfg.write_text(CONFIG.read_text().replace(
+            self.PROMOTER_REVIEW, self.PROMOTER_REVIEW[:-1] + ", author_counts: [cos-rh]}"))
+        git(self.r, "add", str(cfg))
+        git(self.r, "commit", "-q", "-m", "author_counts")
+
+    def stub_identity(self, ac, author="hosted-pulp-bot", repo="pulp/hosted-agents", identity=(True, None)):
+        ac.commit_pulls = lambda sha: ([{"number": 12, "user": {"login": author},
+                                         "merge_commit_sha": sha,
+                                         "head": {"sha": "h" * 40, "repo": {"full_name": repo}}}], None)
+        ac.pr_agent_identity = lambda number, role: identity
+        return ac
+
+    def test_cos_rhs_agent_identity_promoter_merge_needs_one_line(self):
+        ac = self.stub_identity(load(closed=False))
+        head, sha = self.landed_sha(".buzz/images/alcove-promoter/release.py", [("brians-claude", BC, EV)])
+        self.events(ac, {EV: BC}, head)
+        status, why, _ = ac.check_commit(sha)
+        self.assertEqual(status, "OK")
+
+    def test_another_identity_needs_both_lines(self):
+        ac = self.stub_identity(load(closed=False), identity=(False, None))
+        head, sha = self.landed_sha(".buzz/images/alcove-promoter/release.py", [("brians-claude", BC, EV)])
+        self.events(ac, {EV: BC}, head)
+        status, why, _ = ac.check_commit(sha)
+        self.assertEqual(status, "BAD")
+        self.assertIn("needs 2 review lines", why)
+
+    def test_cos_rhs_own_line_alone_still_does_not_merge(self):
+        ac = self.stub_identity(load(closed=False))
+        head, sha = self.landed_sha(".buzz/images/alcove-promoter/release.py", [("cos-rh", COS, EV)])
+        self.events(ac, {EV: COS}, head)
+        status, why, _ = ac.check_commit(sha)
+        self.assertEqual(status, "BAD")
+        self.assertIn("author: cos-rh", why)
+
+    def test_alcove_dev_never_reduces(self):
+        # author_counts names cos-rh only: another author keeps the full two lines, identity or not.
+        ac = self.stub_identity(load(closed=False), author="alcove-bot")
+        head, sha = self.landed_sha(".buzz/images/alcove-promoter/release.py", [("brians-claude", BC, EV)])
+        self.events(ac, {EV: BC}, head)
+        status, why, _ = ac.check_commit(sha)
+        self.assertEqual(status, "BAD")
+        self.assertIn("needs 2 review lines", why)
+
+    def test_a_fork_never_reduces(self):
+        ac = self.stub_identity(load(closed=False), repo="alcove-bot/hosted-agents")
+        head, sha = self.landed_sha(".buzz/images/alcove-promoter/release.py", [("brians-claude", BC, EV)])
+        self.events(ac, {EV: BC}, head)
+        status, why, _ = ac.check_commit(sha)
+        self.assertEqual(status, "BAD")
+        self.assertIn("needs 2 review lines", why)
+
+    def test_an_unreadable_pull_request_is_unknown(self):
+        ac = self.stub_identity(load(closed=False),
+                                identity=(None, "GitHub API: rate limit exceeded"))
+        head, sha = self.landed_sha(".buzz/images/alcove-promoter/release.py", [("brians-claude", BC, EV)])
+        self.events(ac, {EV: BC}, head)
+        status, why, _ = ac.check_commit(sha)
+        self.assertEqual(status, "UNKNOWN")
+        self.assertIn("rate limit", why)
+
+    def test_both_emails_of_every_commit_must_be_the_agent_address(self):
+        ac = load(closed=False)
+        both = {"author": "cos-rh@agents.pulpproject.org", "committer": "cos-rh@agents.pulpproject.org"}
+        self.assertTrue(ac._commits_all_agent([both], "cos-rh"))
+        self.assertTrue(ac._commits_all_agent([both, dict(both)], "cos-rh"))
+        self.assertFalse(ac._commits_all_agent([], "cos-rh"))
+        self.assertFalse(ac._commits_all_agent([{"author": "cos-rh@agents.pulpproject.org",
+                                                 "committer": "alcove-dev@agents.pulpproject.org"}], "cos-rh"))
+        self.assertFalse(ac._commits_all_agent(
+            [{"author": "123+hosted-pulp-bot@users.noreply.github.com",
+              "committer": "123+hosted-pulp-bot@users.noreply.github.com"}], "cos-rh"))
+
+    def test_pr_agent_identity_reads_the_pulls_commits(self):
+        ac = load(closed=False)
+        ac.CACHE_DIR = ""
+        calls = []
+        ac._github_get = lambda url: (calls.append(url) or
+                                      [{"commit": {"author": {"email": "cos-rh@agents.pulpproject.org"},
+                                                   "committer": {"email": "cos-rh@agents.pulpproject.org"}}}], None)
+        self.assertEqual(ac.pr_agent_identity("12", "cos-rh"), (True, None))
+        self.assertEqual(calls, ["https://api.github.com/repos/pulp/hosted-agents/pulls/12/commits"])
+
+    def test_pr_agent_identity_names_the_pull_request_it_read(self):
+        ac = load(closed=False)
+        ac.CACHE_DIR = ""
+        ac._github_get = lambda url: ([{"commit": {"author": {"email": "x@x"},
+                                                    "committer": {"email": "x@x"}}}], None)
+        self.assertEqual(ac.pr_agent_identity("7", "cos-rh"), (False, None))
+
+
 class DirectYesClosed(Repo):
     """The direct yes closed (Brian's Claude, RH #staff e5095b63, 2026-12-27): from the merge of
     #225 (2026-12-27T03:59:33Z) a direct yes counts for nothing, whatever GM_KEY says, and a

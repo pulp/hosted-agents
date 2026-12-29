@@ -14,6 +14,12 @@ auto, whatever its type or author (Brian's Claude, alcove-bench 7997d8ee, 2026-1
 names the logins whose forks the bot reads at all, and those pull requests always need their review lines. Their
 files and commits are read from the pull request's head at its exact sha, and the merge names that sha.
 
+A count type may name `author_counts` (Brian's decision, 2026-12-29, staff 2cbfa202): when the author's role is in
+it, no fork is involved and every commit in the pull request carries that role's own agent identity
+(<slug>@agents.pulpproject.org as both author and committer, never the shared login alone), the author counts as
+one of the type's review lines, so count drops by one. one_of still applies, so the line that remains comes from
+an approver, and the author's own line still never counts.
+
 It is automation plus an audit trail, not a hard fence: it merges with the hosted-pulp-bot token that cos-rh and
 PulpBot also hold (Brian's choice of one shared GitHub identity), so anything holding that token could merge without
 it. Every merge it makes carries a `Merged-by: merge-bot-rh` trailer with the review event ids, so the auditor can
@@ -188,7 +194,7 @@ def above(org, role):
 
 
 _TYPE_KEYS = {"name", "paths", "review", "authors", "author_alone", "auto"}
-_REVIEW_KEYS = {"roles", "count", "one_of"}
+_REVIEW_KEYS = {"roles", "count", "one_of", "author_counts"}
 _TOP_KEYS = {"people", "approvers", "auto", "definition_reviewers", "types"}
 
 
@@ -217,6 +223,11 @@ def load_types(text):
                     # count lines from count different roles, at least one of them from one_of.
                     "count": int((review or {}).get("count") or 1),
                     "one_of": [str(r) for r in (review or {}).get("one_of") or []],
+                    # The author's role counts as one of the count lines when it is listed here and every
+                    # commit in the pull request carries that role's agent identity (Brian's decision,
+                    # 2026-12-29, staff 2cbfa202); one_of still applies, so a line from an approver is still
+                    # needed. Decided in decide, from commit_agent_roles.
+                    "author_counts": [str(r) for r in (review or {}).get("author_counts") or []],
                     "authors": [str(r) for r in t.get("authors") or []],
                     "author_alone": [str(r) for r in t.get("author_alone") or []],
                     "auto": [str(r) for r in t.get("auto") or []]})
@@ -373,12 +384,33 @@ def commit_roles(pr, org):
     return out
 
 
+def commit_agent_roles(commits):
+    """The roles every commit carries as its own agent identity: both its author and its committer email are
+    <slug>@agents.pulpproject.org, the same agent form email_roles reads. The shared hosted-pulp-bot login
+    never satisfies this, whatever login pushed the commit (Brian's decision, 2026-12-29, staff 2cbfa202):
+    only a commit made as the agent itself does. An empty answer, or a commit the shape is not, is no
+    identity, so a pull request like that keeps its full review count."""
+    out = None
+    for c in commits or []:
+        info = c.get("commit") or {}
+        locals_ = []
+        for who in (info.get("author") or {}).get("email"), (info.get("committer") or {}).get("email"):
+            local, _, domain = str(who or "").strip().lower().partition("@")
+            locals_.append(local if domain == "agents.pulpproject.org" and local else None)
+        per = {locals_[0]} if locals_[0] and locals_[0] == locals_[1] else set()
+        out = per if out is None else out & per
+    return out or set()
+
+
 # ---------- The decision ----------
 
-def decide(pr, files, types, org, reviews):
+def decide(pr, files, types, org, reviews, commit_agent=None):
     """{"merge": bool, "why": [...], "types": {...}, "reviews": [...]} for one pull request.
 
-    pr: {"number", "author", "head", "draft", "base"}; files: parse_raw output; reviews: counted_reviews output."""
+    pr: {"number", "author", "head", "draft", "base"}; files: parse_raw output; reviews: counted_reviews output.
+    commit_agent, when the caller passes it, returns the roles every commit in the pull request carries as its
+    own agent identity (commit_agent_roles); it is only read when a type's author_counts could reduce the
+    count, never on a pass with no review lines, so it adds no API call to the passes that never use it."""
     why, used = [], {}
     if pr.get("draft"):
         return {"merge": False, "why": ["the pull request is a draft"], "types": {}, "reviews": []}
@@ -416,9 +448,22 @@ def decide(pr, files, types, org, reviews):
         if author_role and author_role in t["author_alone"] and not pr.get("from_fork"):
             continue
         ok = [r for r in reviews if r["role"] in t["roles"] and r["role"] != author_role and r["role"] not in below_author]
+        who = author_role or f"login {pr.get('author')} (not on the org chart)"
+        # Brian's decision, 2026-12-29, staff 2cbfa202: when the author's role is in the type's author_counts and
+        # every commit in the pull request carries that same role's agent identity, the author counts as one of
+        # the type's review lines, so count drops by one. one_of still applies, so the line that remains comes
+        # from an approver; the author's own line still never counts (decide_one drops it from the same commits);
+        # a fork never reduces; and with no review line at all the full count is asked for, so the comment on a
+        # pull request nobody has lined yet names the unreduced requirement.
+        count = t["count"]
+        if (count > 1 and reviews and author_role and author_role in t["author_counts"]
+                and not pr.get("from_fork")):
+            agent = commit_agent() if commit_agent else set()
+            if author_role in agent:
+                count -= 1
         if not t["roles"]:
             why.append(f"{name}: no review can approve this type")
-        elif t["count"] > 1:
+        elif count > 1:
             # Two lines from two different roles, at least one from one_of (Brian's decision, 2026-12-24, staff
             # d95a62cc): one from cos-rh and one from the approvers, or two different approvers when cos-rh's line
             # does not count. One role's line never counts twice.
@@ -426,20 +471,24 @@ def decide(pr, files, types, org, reviews):
             for r in ok:
                 if r["role"] not in [d["role"] for d in distinct]:
                     distinct.append(r)
-            who = author_role or f"login {pr.get('author')} (not on the org chart)"
-            if len(distinct) < t["count"] or (t["one_of"] and not any(r["role"] in t["one_of"] for r in distinct)):
+            if len(distinct) < count or (t["one_of"] and not any(r["role"] in t["one_of"] for r in distinct)):
                 # The comment names the roles still missing, not just the requirement, so a green pull request
                 # short of a line says who it waits on (Brian's Claude, staff 346cf5c4, 2026-12-25).
                 have = {r["role"] for r in distinct}
                 waiting = [r for r in t["roles"] if r not in have and r != author_role and r not in below_author]
-                why.append(f"{name}: needs {t['count']} review lines from {t['count']} different roles"
+                why.append(f"{name}: needs {count} review lines from {count} different roles"
                            + (f", one from {' or '.join(t['one_of'])}" if t["one_of"] else "")
                            + f"; waiting on {' or '.join(waiting) or 'no role that may still approve it'}"
                            + f" (counted: {', '.join(sorted(have)) or 'none'}; author: {who})")
             else:
-                counted.extend(distinct[:t["count"]])
+                counted.extend(distinct[:count])
+        elif t["one_of"] and not any(r["role"] in t["one_of"] for r in ok):
+            # A count reduced to one keeps its one_of (staff 2cbfa202): the one line must come from an approver,
+            # so a line from another named role does not complete it.
+            waiting = [r for r in t["one_of"] if r != author_role and r not in below_author]
+            why.append(f"{name}: needs a review line from {' or '.join(waiting) or 'no role that may approve it'}"
+                       f", one from {' or '.join(t['one_of'])} (author: {who})")
         elif not ok:
-            who = author_role or f"login {pr.get('author')} (not on the org chart)"
             # Same filter as ok: a line from the author's own role, or a role reporting to it, never counts, so
             # the comment names only the roles that can actually complete it.
             waiting = [r for r in t["roles"] if r != author_role and r not in below_author]
@@ -826,7 +875,11 @@ def decide_one(pr, org, channels, types, events, act, only):
         dropped = [r for r in reviews if r["role"] in in_commits]
         if dropped:
             reviews = [r for r in reviews if r["role"] not in in_commits]
-    d = decide(pr, files, types, org, reviews)
+    d = decide(pr, files, types, org, reviews,
+               # Read only when a type's author_counts could reduce the count (see decide), so it adds no call
+               # to a pass that never uses it.
+               commit_agent=lambda: commit_agent_roles(
+                   github_pages(f"/repos/{REPO}/pulls/{pr['number']}/commits")))
     if dropped and not d["merge"]:
         d = {**d, "why": d["why"] + [f"not counted: a review line from {' and '.join(sorted(r['role'] for r in dropped))}"
                                      ", its login or agent identity authored or committed in this pull request"]}
