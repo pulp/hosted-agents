@@ -1037,11 +1037,15 @@ class AuthorCounts(TypedReview):
 
     def setUp(self):
         super().setUp()
-        cfg = self.r / ".buzz/config/merge-bot/change-types.yaml"
-        cfg.write_text(CONFIG.read_text().replace(
-            self.PROMOTER_REVIEW, self.PROMOTER_REVIEW[:-1] + ", author_counts: [cos-rh]}"))
-        git(self.r, "add", str(cfg))
-        git(self.r, "commit", "-q", "-m", "author_counts")
+        # Before the config line lands this adds author_counts to a copy of the real config; once it has
+        # landed the real config already carries the key, so the class then exercises the live file.
+        text = CONFIG.read_text()
+        if self.PROMOTER_REVIEW in text:
+            cfg = self.r / ".buzz/config/merge-bot/change-types.yaml"
+            cfg.write_text(text.replace(
+                self.PROMOTER_REVIEW, self.PROMOTER_REVIEW[:-1] + ", author_counts: [cos-rh]}"))
+            git(self.r, "add", str(cfg))
+            git(self.r, "commit", "-q", "-m", "author_counts")
 
     def stub_identity(self, ac, author="hosted-pulp-bot", repo="pulp/hosted-agents", identity=(True, None)):
         ac.commit_pulls = lambda sha: ([{"number": 12, "user": {"login": author},

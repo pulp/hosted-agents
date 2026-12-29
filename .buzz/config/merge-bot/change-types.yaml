@@ -52,10 +52,18 @@ types:
 # are needed. Its deployment manifests are part of this type too (Brian's Claude, alcove-bench 616e3dc5,
 # 2026-12-24): the switch from rehearsal to real writes is a change to them, and it must never merge on one
 # line. Until this type is live the promoter's pull requests stay drafts.
+# Brian's decision, 2026-12-29 (staff 2cbfa202): "when you write a change of type `promoter`, one approver's
+# line (mine or a person's) is enough. You as author count as one of the two." So author_counts names cos-rh:
+# when cos-rh authors the change and every commit in the pull request carries cos-rh's own agent identity
+# (<slug>@agents.pulpproject.org as both author and committer, never the shared hosted-pulp-bot login alone),
+# count drops by one and the one remaining line comes from an approver (one_of still applies). The author's own
+# line still never counts, a fork never reduces, and any other author or committer keeps the full two lines.
+# Live in merge-bot-rh v0.2.8 and auditor-rh v0.2.18 (PR 355); an older image refuses this unknown key, which
+# is why this line lands only after both pins are running.
 - name: promoter
   paths: [.buzz/images/alcove-promoter/**, .github/workflows/build-alcove-promoter.yml,
           deploy/buzz-agents/alcove-promoter-*, deploy/buzz-agents/alcove-promoter*]
-  review: {roles: *definition_reviewers, count: 2, one_of: *approvers}
+  review: {roles: *definition_reviewers, count: 2, one_of: *approvers, author_counts: [cos-rh]}
 # The broker files guard the secrets of every agent, so they never merge on green checks alone, whatever the
 # author's role (Brian's Claude, staff a19b9d51, event 154aab56, 2026-12-25, after the first head of PR 155 merged
 # mid-review and reached main broken): a change to them needs a review line.
