@@ -75,19 +75,27 @@ spec:
           type: RuntimeDefault
       containers:
       - name: promoter
-        # v0.3.6 (tag built from the PR 312 merge commit 8e6d69b,
-        # run 52275682832), registry digest. Pinned by digest, never
-        # a tag. On top of v0.3.5, this build reads the suite fixture
-        # keys below and ran the one-off shakedown while
-        # suite_shakedown_slots was set (green 2026-12-28: 23 slots
-        # verified on v0.63.25, verdict under
-        # alcove-promoter/shakedown on the tag commit). With the key
-        # removed, release runs get the fixture settings, so the
-        # schedule checks decide releases from the next release on.
-        # v0.3.5 refuses these keys and would crash-loop, so the keys
-        # and this digest swap travel in one change.
-        # Rollback digest: f73c9fc8254523f35df2469fcb4a4cc9a6463cc7d7353f6a31d3bcf003e33773 (v0.3.5).
-        image: ghcr.io/pulp/alcove-promoter@sha256:8877105f1000da662460c008cff3c3914d1e7549be1f5252b5e4de2a7355985b
+        # v0.3.7 (tag built from the PR 349 merge commit da15c9a,
+        # run 52576520839), registry digest. Pinned by digest, never
+        # a tag. On top of v0.3.6, this build passes the suite's
+        # GitLab test-project settings (suite_gitlab_url,
+        # suite_gitlab_project here, suite_gitlab_token in
+        # PROMOTER_INTERNAL) to the staging suite as
+        # ALCOVE_SUITE_GITLAB_* env, each only when set, so the
+        # suite's gitlab-publish and workflow-run checks run. While
+        # any of the three is unset the suite skips both checks with
+        # a visible line naming the missing keys, so releases keep
+        # flowing in the window before the token lands in Vault.
+        # v0.3.6 refuses these keys and would crash-loop, so the
+        # public keys and this digest swap travel in one change, and
+        # the seventh internal key lands in the Vault entry only
+        # after this image is live.
+        # Rollback digest: 8877105f1000da662460c008cff3c3914d1e7549be1f5252b5e4de2a7355985b (v0.3.6).
+        # Rolling back to v0.3.6 is not just the digest swap: the
+        # two suite_gitlab_* public keys below must be removed too,
+        # and the Vault version of agent-merge-bot-rh set back, so
+        # PROMOTER_INTERNAL holds only the six keys v0.3.6 knows.
+        image: ghcr.io/pulp/alcove-promoter@sha256:da8495ea6a4bd696718978d213c29112ed8598c7901dc1440bab1d386ebfc598
         imagePullPolicy: IfNotPresent
         args: ["-write"]
         securityContext:
@@ -128,7 +136,7 @@ spec:
               name: agent-merge-bot-rh
               key: PROMOTER_INTERNAL
         # The public config. Flat key:value lines, same schema as
-        # config.example.yaml minus the four internal keys. start_after and
+        # config.example.yaml minus the seven internal keys. start_after and
         # hold_production live here on purpose: a reviewed pull request, not a
         # Vault write, decides whether production can move.
         - name: PROMOTER_CONFIG
@@ -191,6 +199,20 @@ spec:
             suite_judge_window: 3600
             suite_state_file: /var/lib/promoter/suite-state.json
             suite_timeout: 45m
+            # The suite's GitLab test project (PR 349): an empty
+            # throwaway project the suite's gitlab-publish and
+            # workflow-run checks exercise. Public, nothing
+            # credentialed, like the fixture keys above; the project
+            # access token that goes with them is the seventh
+            # internal key, added to the Vault entry only after this
+            # image is live. Same host as gitlab_api, without the
+            # path. Until the token lands the suite skips both
+            # checks with a visible line naming the missing keys.
+            # v0.3.6 refuses these keys and would crash-loop, so
+            # they ride the v0.3.7 digest swap in this same change,
+            # and a rollback removes them (see the image comment).
+            suite_gitlab_url: https://gitlab.cee.redhat.com
+            suite_gitlab_project: hosted-pulp/alcove-suite-fixture
         resources:
           requests:
             cpu: 50m
