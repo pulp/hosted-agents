@@ -1,9 +1,11 @@
 package main
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -36,7 +38,7 @@ const canaryRedOut = "PASS: healthy on 0.1.0\n" +
 	"REPORT: FAIL sign-in: login refused\n" +
 	"REPORT: canary checks: 0 passed, 1 failed, 0 skipped\n"
 
-var errCanaryRed = errors.New("staging suite failed: exit status 1")
+var errCanaryRed = errors.New("canary failed: exit status 1")
 
 func (c *canaryByTag) Run(tag, targetURL string, deployedAt time.Time) (string, error) {
 	c.mu.Lock()
@@ -385,6 +387,50 @@ func TestCanaryRerunRedKeepsHold(t *testing.T) {
 	}
 }
 
+// Removing the line re-arms it: a red re-run spends the line, an empty line
+// at a tick clears the spent record, and naming the same release again then
+// runs the canary once more — so an outage that ends for real is clearable
+// without cutting a new release or editing the state by hand.
+func TestCanaryRerunLineRemovalRearmsIt(t *testing.T) {
+	s, canary := newCanaryStack(t, "v0.1.0", func(c *Config) { c.CanaryRerun = "v0.1.0" })
+	canary.Verdicts["v0.1.0"] = canaryVerdict{Out: canaryRedOut, Err: errCanaryRed}
+	seedCanaryHold(t, s, "v0.1.0")
+	if err := s.p.Tick(); err != nil {
+		t.Fatal(err)
+	}
+	if s.state.CanaryRerunConsumed != "v0.1.0" {
+		t.Fatalf("a red re-run must spend the line, got %q", s.state.CanaryRerunConsumed)
+	}
+	if !s.state.ProductionHold || s.state.HoldCode != "canary_failed" {
+		t.Fatal("the hold must stay after the red re-run")
+	}
+	// The line is removed from the config: the next tick clears the spent
+	// record, so the same release can be named again.
+	s.cfg.CanaryRerun = ""
+	s.p.Cfg.CanaryRerun = ""
+	if err := s.p.Tick(); err != nil {
+		t.Fatal(err)
+	}
+	if s.state.CanaryRerunConsumed != "" {
+		t.Fatalf("an empty line must re-arm the rerun, got %q", s.state.CanaryRerunConsumed)
+	}
+	// The line comes back with the outage over: the same tag runs again and
+	// green lifts the hold.
+	s.cfg.CanaryRerun = "v0.1.0"
+	s.p.Cfg.CanaryRerun = "v0.1.0"
+	canary.Verdicts["v0.1.0"] = canaryVerdict{Out: canaryGreenOut}
+	if err := s.p.Tick(); err != nil {
+		t.Fatal(err)
+	}
+	if s.state.ProductionHold || s.state.HoldTag != "" || s.state.HoldCode != "" {
+		t.Fatalf("the green re-run after re-arming must lift the hold: hold=%v tag=%q code=%q",
+			s.state.ProductionHold, s.state.HoldTag, s.state.HoldCode)
+	}
+	if canary.calls() != 2 {
+		t.Fatalf("the canary must have run once per line, got %d runs", canary.calls())
+	}
+}
+
 // Production not running the named tag leaves the line armed: the whole
 // point is judging the live install, and a re-run against anything else
 // would decide nothing.
@@ -527,34 +573,94 @@ func TestCanaryDefaults(t *testing.T) {
 	}
 }
 
-// The model keys are all-or-nothing, and so is the k8s pair: a half-set
-// configuration can only ever skip, which is an error, not a quiet no-op.
-func TestModelAndK8sKeysAllOrNothing(t *testing.T) {
-	base := func(pubExtra, intExtra string) (Config, error) {
+// A half-set model or k8s group must load, not fail: the Vault entry and
+// the deployment manifest never change in the same moment, so whichever
+// half arrives first would crash-loop a refusing pod until the other
+// follows. Instead the half-set group logs one clear line naming the
+// missing key and is left off (its check skips visibly), and a whole group
+// works exactly as before with nothing logged.
+func TestModelAndK8sKeysHalfSetLoadWithAWarning(t *testing.T) {
+	var buf bytes.Buffer
+	log.SetOutput(&buf)
+	t.Cleanup(func() { log.SetOutput(os.Stderr) })
+	base := func(pubExtra, intExtra string) Config {
 		t.Helper()
 		t.Setenv("PROMOTER_CONFIG", envConfigPublic+pubExtra)
 		t.Setenv("PROMOTER_INTERNAL", envConfigInternal+intExtra)
-		return LoadEnvConfig()
+		cfg, err := LoadEnvConfig()
+		if err != nil {
+			t.Fatalf("a half-set group must load: %v", err)
+		}
+		return cfg
 	}
-	if _, err := base("suite_model_credential: test-model\n", ""); err == nil || !strings.Contains(err.Error(), "suite_model_project") {
-		t.Fatalf("a model name alone must fail naming the missing key: %v", err)
+	// The manifest half of the model group first: the JSON is still missing.
+	cfg := base("suite_model_credential: test-model\nsuite_model_project: proj\nsuite_model_region: us-east1\n", "")
+	if cfg.SuiteModelCredential != "" || cfg.SuiteModelProject != "" || cfg.SuiteModelRegion != "" || cfg.SuiteModelCredentialJSON != "" {
+		t.Fatalf("the half-set model group must be left off, got %+v", cfg)
 	}
-	if _, err := base("suite_k8s_secret_ref: secret/key\n", ""); err == nil || !strings.Contains(err.Error(), "suite_k8s_credential_value") {
-		t.Fatalf("a k8s reference alone must fail naming the missing key: %v", err)
+	if !strings.Contains(buf.String(), "suite_model_credential_json") {
+		t.Fatalf("the line must name the missing key, got %q", buf.String())
 	}
-	// Whole: loads clean, and every key lands where it belongs. The JSON
-	// and the dummy value are internal keys, so they ride the Secret part.
-	cfg, err := base(
+	// The Vault half of the model group first: the JSON without its public
+	// keys.
+	buf.Reset()
+	cfg = base("", "suite_model_credential_json: {\"type\":\"service_account\"}\n")
+	if cfg.SuiteModelCredentialJSON != "" {
+		t.Fatalf("the half-set model group must be left off, got %+v", cfg)
+	}
+	if !strings.Contains(buf.String(), "suite_model_credential is unset") {
+		t.Fatalf("the line must name the missing key, got %q", buf.String())
+	}
+	// The k8s pair, each half.
+	buf.Reset()
+	cfg = base("suite_k8s_secret_ref: secret/key\n", "")
+	if cfg.SuiteK8sSecretRef != "" || cfg.SuiteK8sCredentialValue != "" {
+		t.Fatalf("the half-set k8s pair must be left off, got %+v", cfg)
+	}
+	if !strings.Contains(buf.String(), "suite_k8s_credential_value") {
+		t.Fatalf("the line must name the missing key, got %q", buf.String())
+	}
+	buf.Reset()
+	cfg = base("", "suite_k8s_credential_value: dummy\n")
+	if cfg.SuiteK8sSecretRef != "" || cfg.SuiteK8sCredentialValue != "" {
+		t.Fatalf("the half-set k8s pair must be left off, got %+v", cfg)
+	}
+	if !strings.Contains(buf.String(), "suite_k8s_secret_ref") {
+		t.Fatalf("the line must name the missing key, got %q", buf.String())
+	}
+	// Whole: loads clean with no warning, and every key lands where it
+	// belongs. The JSON and the dummy value are internal keys, so they ride
+	// the Secret part.
+	buf.Reset()
+	cfg = base(
 		"suite_model_credential: test-model\nsuite_model_project: proj\nsuite_model_region: us-east1\nsuite_k8s_secret_ref: secret/key\n",
 		"suite_model_credential_json: {\"type\":\"service_account\"}\nsuite_k8s_credential_value: dummy\n")
-	if err != nil {
-		t.Fatal(err)
-	}
 	if cfg.SuiteModelCredential != "test-model" || cfg.SuiteModelProject != "proj" || cfg.SuiteModelRegion != "us-east1" {
 		t.Fatalf("model keys wrong: %+v", cfg)
 	}
 	if cfg.SuiteModelCredentialJSON == "" || cfg.SuiteK8sSecretRef != "secret/key" || cfg.SuiteK8sCredentialValue != "dummy" {
 		t.Fatalf("k8s and json keys wrong: %+v", cfg)
+	}
+	if buf.String() != "" {
+		t.Fatalf("a whole group must log nothing, got %q", buf.String())
+	}
+}
+
+// A realistic one-line service-account JSON survives PROMOTER_INTERNAL
+// unchanged: escaped newlines inside the private key, colons in the value
+// (the parser cuts at the first one only), and '#' characters that are not
+// comments (only a whole line starting with '#' is one).
+func TestServiceAccountJSONPassesThroughInternalUnchanged(t *testing.T) {
+	sa := `{"type":"service_account","project_id":"proj-123","private_key_id":"a1#b2","private_key":"-----BEGIN PRIVATE KEY-----\nMIIEvQ#IvB\n-----END PRIVATE KEY-----\n","client_email":"svc#acc@proj-123.iam.gserviceaccount.com","client_id":"123","auth_uri":"https://accounts.google.com/o/oauth2/auth","token_uri":"https://oauth2.googleapis.com/token"}`
+	t.Setenv("PROMOTER_CONFIG", envConfigPublic+
+		"suite_model_credential: test-model\nsuite_model_project: proj-123\nsuite_model_region: us-east5\n")
+	t.Setenv("PROMOTER_INTERNAL", envConfigInternal+"suite_model_credential_json: "+sa+"\n")
+	cfg, err := LoadEnvConfig()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.SuiteModelCredentialJSON != sa {
+		t.Fatalf("the JSON must pass through unchanged:\n got %q\nwant %q", cfg.SuiteModelCredentialJSON, sa)
 	}
 }
 
@@ -631,6 +737,96 @@ func TestSuiteRunnerPassesModelAndK8sEnv(t *testing.T) {
 		if strings.Contains(out, absent) {
 			t.Fatalf("unset settings must not pass %s; output:\n%s", absent, out)
 		}
+	}
+}
+
+// --- provisioning failures ---
+
+// failBridge refuses every provisioning, the way a 409, a bad service
+// account or an unexpected Bridge answer would.
+type failBridge struct{}
+
+func (failBridge) EnsureModelCredential(name, projectID, region, credentialJSON string) error {
+	return errors.New("provisioning refused: the team already has an LLM credential")
+}
+
+// A failed provisioning must not stop the release: the model-call check is
+// report-only, so it fails by itself in the suite's report while the
+// release goes green on staging. Ten bad provisioning ticks must never end
+// in tick_failures over a check that decides nothing.
+func TestProvisioningFailureDoesNotStopTheRelease(t *testing.T) {
+	var logs []string
+	s := newStack(t, "v0.1.0", func(c *Config) {
+		c.SuiteModelCredential = "test-model"
+		c.SuiteModelProject = "proj"
+		c.SuiteModelRegion = "us-east1"
+	})
+	s.p.Logf = func(format string, args ...any) { logs = append(logs, fmt.Sprintf(format, args...)) }
+	s.p.Bridge = failBridge{}
+	mergeAll(s, "v0.1.0")
+	if err := s.p.Tick(); err != nil {
+		t.Fatal(err)
+	}
+	if ph := s.phase("v0.1.0"); ph == PhaseStopped || ph == PhaseProdHold {
+		t.Fatalf("the release must not stop on a provisioning failure, got %q (note %q)",
+			ph, s.state.Get("v0.1.0").Note)
+	}
+	st := s.state.Get("v0.1.0")
+	if st.FailCount != 0 || st.LastError != "" {
+		t.Fatalf("a provisioning failure must not count as a tick failure: %+v", st)
+	}
+	var warned bool
+	for _, l := range logs {
+		if strings.Contains(l, "running the suite anyway") {
+			warned = true
+		}
+	}
+	if !warned {
+		t.Fatalf("the log must say the suite ran anyway, got %v", logs)
+	}
+}
+
+// The runner's error names the run it judged: the same Run serves the
+// staging suite and the production canary, and a hold's wake must say
+// which one was red.
+func TestRunnerErrorNamesTheRun(t *testing.T) {
+	repo := t.TempDir()
+	run := func(args ...string) {
+		cmd := exec.Command("git", args...)
+		cmd.Dir = repo
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %v: %s", args, err, out)
+		}
+	}
+	run("init", "-q", ".")
+	run("config", "user.email", "t@example.com")
+	run("config", "user.name", "t")
+	if err := os.MkdirAll(repo+"/staging-tests", 0755); err != nil {
+		t.Fatal(err)
+	}
+	// The script fails, so Run returns its "failed" error with the label.
+	if err := os.WriteFile(repo+"/staging-tests/run.sh", []byte("#!/bin/sh\nexit 3\n"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	run("add", "staging-tests")
+	run("commit", "-qm", "suite")
+	run("tag", "v0.1.0")
+
+	s := SuiteRunner{
+		RepoURL: "file://" + repo,
+		Command: "./staging-tests/run.sh",
+		Timeout: time.Minute,
+		Mode:    "report",
+		Label:   "canary",
+	}
+	_, err := s.Run("v0.1.0", "https://prod.example", time.Time{})
+	if err == nil || !strings.HasPrefix(err.Error(), "canary failed:") {
+		t.Fatalf("the canary's error must say canary, got %v", err)
+	}
+	s.Label = ""
+	_, err = s.Run("v0.1.0", "https://stage.example", time.Time{})
+	if err == nil || !strings.HasPrefix(err.Error(), "staging suite failed:") {
+		t.Fatalf("the default error must say staging suite, got %v", err)
 	}
 }
 

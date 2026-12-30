@@ -86,6 +86,11 @@ type SuiteRunner struct {
 	// canary SKIP (no test login, no GitLab keys) then counts as a
 	// failure instead of a pass. Only the canary runner sets it.
 	CanaryRequired bool
+	// Label names the runner in its error text ("staging suite failed",
+	// "canary failed"): the same Run serves the staging suite and the
+	// production canary, and a hold's wake must say which one was red.
+	// Empty means the staging suite.
+	Label string
 }
 
 // Run clones the tag and runs the suite. Exit 0 is pass; anything else,
@@ -190,7 +195,11 @@ func (s SuiteRunner) Run(tag, targetURL string, deployedAt time.Time) (string, e
 	}
 	out, err := cmd.CombinedOutput()
 	if err != nil {
-		return string(out), fmt.Errorf("staging suite failed: %v: %s", err, out)
+		label := s.Label
+		if label == "" {
+			label = "staging suite"
+		}
+		return string(out), fmt.Errorf("%s failed: %v: %s", label, err, out)
 	}
 	return string(out), nil
 }

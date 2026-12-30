@@ -741,7 +741,13 @@ func (p *Promoter) staging(rel Release, phase string) error {
 		// --- the staging suite. Runs once per release; a restart before it
 		// passed runs it, a restart after does not. ---
 		if perr := p.provisionModelCredential(); perr != nil {
-			return perr
+			// A failed provisioning must not stop the release: the
+			// model-call check is still report-only, and it fails by
+			// itself in the suite's report below. Once that check decides,
+			// its own failure is what stops the release, in the right
+			// place; ten bad provisioning ticks must not end in
+			// tick_failures over a check that decides nothing.
+			p.logf("model credential provisioning failed (%v); running the suite anyway", perr)
 		}
 		out, err := p.Suite.Run(tag, baseURL(p.Cfg.StagingHealthURL), deployedAt)
 		suiteOut = out

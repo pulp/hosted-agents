@@ -35,6 +35,7 @@ func buildCanaryRunner(cfg Config) SuiteRunner {
 		Command:            cfg.CanaryCommand,
 		Timeout:            cfg.CanaryTimeout,
 		Mode:               "report",
+		Label:              "canary",
 		TestUser:           cfg.CanaryTestUser,
 		TestPass:           cfg.CanaryTestPass,
 		SuiteGitlabURL:     cfg.SuiteGitlabURL,
@@ -177,11 +178,26 @@ func (p *Promoter) holdCanary(rel Release, out string, runErr error) error {
 // release). Green lifts a hold whose code is canary_failed and posts the
 // production success status; red keeps the hold; production not running
 // the named tag, or health that cannot be read, leaves the line armed for
-// the next tick. Like unhold_production, the line is public and reviewed:
+// the next tick. Removing the line re-arms it: a red re-run spends the
+// line, but an empty line at a tick clears the spent record, so the same
+// tag can be named again once the outage really ends without editing the
+// state by hand. Like unhold_production, the line is public and reviewed:
 // it moves production state, so it never lives in Vault.
 func (p *Promoter) tickCanaryRerun() {
 	tag := p.Cfg.CanaryRerun
-	if tag == "" || p.State.CanaryRerunConsumed == tag || p.rehearsing {
+	if tag == "" {
+		// An empty line re-arms the last consumed one: removing the line is
+		// the arming gesture, the reverse of writing it.
+		if prev := p.State.CanaryRerunConsumed; prev != "" {
+			p.State.CanaryRerunConsumed = ""
+			p.logf("canary_rerun: the line is empty again; %s can be named once more", prev)
+			if err := p.save(); err != nil {
+				p.logf("canary_rerun: %v", err)
+			}
+		}
+		return
+	}
+	if p.State.CanaryRerunConsumed == tag || p.rehearsing {
 		return
 	}
 	h, ok, herr := p.Production.CheckVersion(tag)

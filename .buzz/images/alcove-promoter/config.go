@@ -2,6 +2,7 @@ package main
 
 import (
 	"fmt"
+	"log"
 	"os"
 	"strconv"
 	"strings"
@@ -468,10 +469,14 @@ func validateConfig(cfg Config, source string) (Config, error) {
 	if cfg.CanaryRetryAfter == 0 {
 		cfg.CanaryRetryAfter = 10 * time.Minute
 	}
-	// The model credential is provisioned whole or not at all: a half-set
-	// configuration can only ever skip, but a name without its JSON would
-	// look configured and then fail every provisioning at once, so it is
-	// an error rather than a quiet no-op.
+	// The model and k8s groups are all-or-nothing in effect, but a half-set
+	// one must not refuse the config: the Vault entry and the deployment
+	// manifest never change in the same moment, and whichever half lands
+	// first would crash-loop the pod until the other follows. Instead a
+	// half-set group logs one clear line at start naming the missing key and
+	// is left off entirely, so the suite skips its check visibly (a SKIP in
+	// the suite output and the staging status text) until the missing half
+	// arrives. A whole group behaves exactly as before.
 	if cfg.SuiteModelCredential != "" || cfg.SuiteModelProject != "" || cfg.SuiteModelRegion != "" || cfg.SuiteModelCredentialJSON != "" {
 		missing := ""
 		switch {
@@ -485,7 +490,8 @@ func validateConfig(cfg Config, source string) (Config, error) {
 			missing = "suite_model_credential_json"
 		}
 		if missing != "" {
-			return cfg, fmt.Errorf("config %s: %s must be set when any suite_model_* key is set", source, missing)
+			log.Printf("config %s: %s is unset while the rest of the suite_model_* group is set; the model-call check is left off and skips visibly until the missing key lands", source, missing)
+			cfg.SuiteModelCredential, cfg.SuiteModelProject, cfg.SuiteModelRegion, cfg.SuiteModelCredentialJSON = "", "", "", ""
 		}
 	}
 	// Same for the k8s-secret test pair: the reference without its value
@@ -495,7 +501,8 @@ func validateConfig(cfg Config, source string) (Config, error) {
 		if cfg.SuiteK8sSecretRef != "" {
 			missing = "suite_k8s_credential_value"
 		}
-		return cfg, fmt.Errorf("config %s: %s must be set when the other suite_k8s key is set", source, missing)
+		log.Printf("config %s: %s is unset while the other suite_k8s key is set; the k8s-cred-run check is left off and skips visibly until the missing key lands", source, missing)
+		cfg.SuiteK8sSecretRef, cfg.SuiteK8sCredentialValue = "", ""
 	}
 	// The shakedown drives the schedule checks itself, so it needs the
 	// settings they run on; a shakedown key without them can only ever

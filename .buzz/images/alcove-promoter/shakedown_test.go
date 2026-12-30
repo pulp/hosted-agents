@@ -82,8 +82,8 @@ func newShakedownStack(t *testing.T, slots int) (*Promoter, *shakedownFake, *[]t
 		GH:  gh.client(),
 		Staging: &HealthPoller{URL: cfg.StagingHealthURL, HTTP: staging.srv.Client(),
 			Logf: func(string, ...any) {}},
-		State:          &st,
-		StatePath:      cfg.StateFile,
+		State:     &st,
+		StatePath: cfg.StateFile,
 		Logf: func(format string, args ...any) {
 			log.WriteString(fmt.Sprintf(format, args...) + "\n")
 		},
