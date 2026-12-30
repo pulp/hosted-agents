@@ -76,6 +76,9 @@ func buildSuiteRunner(cfg Config) SuiteRunner {
 		SuiteGitlabURL:     cfg.SuiteGitlabURL,
 		SuiteGitlabProject: cfg.SuiteGitlabProject,
 		SuiteGitlabToken:   cfg.SuiteGitlabToken,
+		ModelCredential:    cfg.SuiteModelCredential,
+		K8sSecretRef:       cfg.SuiteK8sSecretRef,
+		K8sCredentialValue: cfg.SuiteK8sCredentialValue,
 	}
 	if cfg.SuiteShakedownSlots == 0 {
 		r.FixtureRepoURL = cfg.SuiteFixtureRepoURL

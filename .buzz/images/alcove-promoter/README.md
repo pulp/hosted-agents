@@ -29,6 +29,17 @@ production hold does not block the line):
    gets the install base URL, never the health endpoint, and nothing else
    from the environment besides PATH and HOME.
 4. On green, the same for production. On failure, stop the release for good.
+5. Once production is live on the release, run the production canary from
+   the repo at the tag (`canary_command`, against the production install,
+   with the canary's own plain test login). Green completes the release
+   and the canary's REPORT summary rides the production status text; a
+   first failure is retried after `canary_retry_after`, and a second puts
+   production on hold — the same hold a broken deploy sets, lifted the
+   same way, by the reviewed `unhold_production` line naming the fix. A
+   restart in the middle of a canary starts it again: the result is
+   written only when a run finishes. `canary_rerun: <tag>` re-runs the
+   canary of a release that is already live; green lifts a canary hold
+   without cutting a new release, red keeps it, and the line works once.
 
 Failures and production holds post a machine-formatted commit status on the
 release commit (`PROMOTER stopped: <code>`, `PROMOTER production hold:
@@ -86,17 +97,31 @@ reviewed pull request.
 
 Configuration on the pod is split by who reviews it: `PROMOTER_CONFIG`
 holds the public part as one env value in the deployment manifest, and
-`PROMOTER_INTERNAL` holds exactly the seven install keys from a single-key
+`PROMOTER_INTERNAL` holds the eleven internal keys from a single-key
 Secret mount (the four install keys, the staging test login the suite
-signs in with, and the suite GitLab project access token); the loader
-refuses each part's keys in the other. The three optional keys follow the
-same ordering rule: the promoter version before this one refuses any
-internal key it does not know, so each lands in the Vault entry only after
-the version that reads it is live; until then the pod runs on the four old
-keys and the suite reports the work checks those keys gate as not run. The
-process is non-dumpable from its first instruction, so the staging suite
-it spawns — same user, clean environment — still cannot read its
-environment where the tokens live.
+signs in with, the suite GitLab project access token, the canary's own
+test login on production, the model provider service-account JSON, and
+the dummy value of the k8s-secret test key); the loader refuses each
+part's keys in the other, and `hold_production`, `unhold_production`,
+`canary_rerun` and `start_after` never ride an unreviewed Vault write.
+The optional keys follow the same ordering rule: the promoter version
+before this one refuses any internal key it does not know, so each lands
+in the Vault entry only after the version that reads it is live; until
+then the pod runs on the keys it knows and the suite and the canary
+report the work checks those keys gate as not run. The process is
+non-dumpable from its first instruction, so the staging suite it spawns
+— same user, clean environment — still cannot read its environment
+where the tokens live.
+
+The model provider credential never reaches the suite at all: before the
+suite runs, the promoter logs into the staging Bridge as the ordinary
+staging test user and provisions the credential under the configured name
+(provider google-vertex, auth_type service_account), deleting a leftover
+credential of the same name first so a rotated service account replaces
+its own older version instead of tripping the one-LLM-per-team rule; a
+409 that still comes back means a different credential fills the slot and
+is a conflict for a person, never something the promoter deletes around.
+The suite receives only the credential NAME as an environment variable.
 
 Credentials: `GH_TOKEN` and `GITLAB_TOKEN` env vars from single-key Secret
 mounts. No Bridge credentials; the health endpoints answer without login.
@@ -107,4 +132,9 @@ strict fakes (unknown parameters, wrong types and overlong status texts are
 rejected): failed suite, version never comes up, unhealthy production,
 restart mid-promotion, two releases close together, the off-main and
 red-checks gates, the release-run gate, the deploy-file bump against golden
-files, the hold rules, the wake retry, and the rehearsal.
+files, the hold rules, the wake retry, and the rehearsal. The canary has
+its own: green riding the status text, the old-tag skip, the retry-then-
+hold sequence, the full broken-then-fix-then-waiting-release hold sequence,
+the restart mid-canary, the re-run's green/red/not-live cases, the config
+partition for every new key, and the Bridge provisioning including the
+same-name delete and the 409 that must not be deleted around.

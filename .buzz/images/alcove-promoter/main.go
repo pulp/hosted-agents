@@ -108,6 +108,20 @@ func main() {
 		StatePath: cfg.StateFile,
 		Logf:      log.Printf,
 	}
+	// The model provider credential is provisioned into the staging
+	// Bridge as the ordinary staging test user, so the service-account
+	// JSON (an internal key) stays in this process and the suite gets
+	// only the credential name. While either the model keys or the
+	// staging login are unset there is nothing to provision and the
+	// suite's model-call check skips visibly.
+	if cfg.SuiteModelCredential != "" && cfg.SuiteTestUser != "" {
+		p.Bridge = &BridgeClient{
+			BaseURL:  baseURL(cfg.StagingHealthURL),
+			Username: cfg.SuiteTestUser,
+			Password: cfg.SuiteTestPass,
+			Logf:     log.Printf,
+		}
+	}
 	// The long waits can outlast main moving; the line statuses stay
 	// fresh through every poll loop so the queue's required check never
 	// fails on a statusless head.

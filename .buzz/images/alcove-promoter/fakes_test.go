@@ -983,9 +983,14 @@ type stack struct {
 	staging *fakeHealth
 	prod    *fakeHealth
 	suite   *fakeSuite
-	p       *Promoter
-	state   *State
-	cfg     Config
+	// canary is the canary fake; a test that wants the canary to run
+	// creates it and calls reload. nil leaves p.Canary nil, and with the
+	// raw test Config carrying no canary_command the canary is skipped,
+	// exactly the state of a promoter configued before this change.
+	canary Suite
+	p      *Promoter
+	state  *State
+	cfg    Config
 }
 
 func newStack(t *testing.T, tag string, cfgOver func(*Config)) *stack {
@@ -1038,6 +1043,7 @@ func (s *stack) reload() {
 		Production: &HealthPoller{URL: s.cfg.ProductionHealthURL, HTTP: s.prod.srv.Client(),
 			Logf: func(string, ...any) {}},
 		Suite:     s.suite,
+		Canary:    s.canary,
 		State:     &st,
 		StatePath: s.cfg.StateFile,
 		Logf:      func(string, ...any) {},

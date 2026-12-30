@@ -3,17 +3,21 @@
 # live only in the pod's config, never in this public repo.
 #
 # On the pod the config is split in two by who reviews it:
-#   PROMOTER_CONFIG   the public part below (everything except the four
-#                     install keys), one env value in the deployment
+#   PROMOTER_CONFIG   the public part below (everything except the
+#                     internal keys), one env value in the deployment
 #                     manifest, so a change is one reviewed pull request
 #                     and one pod restart.
-#   PROMOTER_INTERNAL exactly the four keys staging_namespace,
-#                     production_namespace, staging_health_url,
-#                     production_health_url, one env value from a
-#                     single-key Secret mount.
-# The loader refuses the four in PROMOTER_CONFIG and anything else in
-# PROMOTER_INTERNAL, so neither part can quietly grow the other's keys.
-# The one-file form below is for running by hand with -config.
+#   PROMOTER_INTERNAL exactly the eleven internal keys: the four install
+#                     keys, the staging test login, the suite GitLab
+#                     project access token, the canary test login, the
+#                     model provider service-account JSON and the k8s
+#                     test key value, one env value from a single-key
+#                     Secret mount.
+# The loader refuses the internal keys in PROMOTER_CONFIG and anything
+# else in PROMOTER_INTERNAL, so neither part can quietly grow the other's
+# keys; hold_production, unhold_production, canary_rerun and start_after
+# can never ride an unreviewed Vault write. The one-file form below is
+# for running by hand with -config.
 
 github_repo: alcove-ai/alcove
 github_api: https://api.github.com
@@ -126,5 +130,59 @@ suite_mode: report
 # for the release that broke production too. It ends with this reviewed
 # one-line pull request, naming a release strictly newer than the one that
 # broke production, effective only once that named release is green on
-# staging. The line works once; remove it after it has done its job.
+# staging. The line works once; remove it after it has done its job. When
+# several releases wait behind a hold, the one this line names runs first.
 # unhold_production: v0.0.0
+
+# --- the production canary (goal 11 criterion 8) ---
+# Once a release is live on production, the promoter runs the canary from
+# the release tag against the production install, with the canary's own
+# plain test login (canary_test_username / canary_test_password, internal
+# keys, not this file). A green canary completes the release and its
+# REPORT summary rides the production status text; a red one, after one
+# retry past a blip, holds production exactly like a broken deploy — the
+# same hold, lifted the same way, by the unhold line above naming the fix.
+# All four keys below are public on purpose: they move production state,
+# so flipping one is a reviewed pull request, never a Vault write.
+
+# Defaults to ./staging-tests/canary.sh; a tag older than that file skips
+# the canary (logged, recorded as skipped), because canary_required is
+# flipped on only after the first passing canary, by which time every
+# release tag carries the script.
+# canary_command: ./staging-tests/canary.sh
+# canary_timeout: 15m             # bounds one canary run
+# canary_retry_after: 10m         # the pause between the first and second
+#                                  # run, so an internal-GitLab blip holds
+#                                  # nothing; a second failure holds
+
+# Once true, a canary SKIP (no test login, no GitLab keys) counts as a
+# failure instead of a pass: by then the keys exist and a missing one must
+# never look like a fine release. Off at first; flipped on in the reviewed
+# change that follows the first passing canary.
+# canary_required: false
+
+# Names a release that is already live on production: the promoter re-runs
+# its canary, and a green re-run lifts a hold set by a canary failure
+# without cutting a new release (an outage that cleared by itself). A red
+# re-run keeps the hold. Production must run the named tag, or the line
+# stays armed. Like unhold_production, the line works once and must be
+# removed to arm a new one.
+# canary_rerun: v0.0.0
+
+# --- the suite's credential checks (goal 11 line 4) ---
+# The model provider credential for the suite's model-call check. The
+# promoter provisions it into the staging Bridge as the staging test user
+# before the suite runs, so the service-account JSON (an internal key,
+# suite_model_credential_json) stays in the promoter's own environment and
+# the suite gets only the NAME. The name, project and region are public:
+# they name nothing secret. All four keys are all-or-nothing: while any is
+# unset the check skips visibly and releases keep flowing. provider is
+# google-vertex, auth_type service_account.
+# suite_model_credential: alcove-suite-model
+# suite_model_project: hosted-pulp
+# suite_model_region: us-east1
+
+# The k8s-secret test pair for the suite's k8s-cred-run check: the
+# "<secret>/<key>" reference is a public dummy; the value that key must
+# carry is internal (suite_k8s_credential_value). Both or neither.
+# suite_k8s_secret_ref: alcove-suite-test/test-key

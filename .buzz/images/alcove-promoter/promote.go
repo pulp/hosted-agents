@@ -54,6 +54,19 @@ type Promoter struct {
 	StatePath  string
 	Logf       func(format string, args ...any)
 
+	// Canary is the suite the production canary runs; nil means it is
+	// built from the config on first use (the tests inject a fake here).
+	Canary Suite
+	// Bridge provisions the suite's test credentials into the staging
+	// Bridge; nil while the model keys or the staging login are unset.
+	Bridge BridgeProvisioner
+	// canaryFails and canaryRetryAt are the canary's retry bookkeeping, in
+	// memory on purpose: a canary result reaches the state file only when
+	// a run finishes, so a restart mid-canary starts it from scratch
+	// instead of inheriting a half-decided retry.
+	canaryFails   map[string]int
+	canaryRetryAt map[string]time.Time
+
 	// ShakedownSuite overrides the suite the shakedown runs, for the
 	// tests; nil means the shakedown builds its own runner from the
 	// config.
@@ -93,6 +106,9 @@ func (p *Promoter) Tick() error {
 	// alcove-dev, so losing one silences the promoter for good.
 	p.postOwedWakes()
 	p.postOwedCloses()
+	// The canary_rerun line is consumed before the releases are walked: it
+	// is about a release that is already live, not one waiting its turn.
+	p.tickCanaryRerun()
 
 	rels, err := p.GH.ListReleases()
 	if err != nil {
@@ -108,6 +124,10 @@ func (p *Promoter) Tick() error {
 	// reads them even when the tick ends early or processes nothing.
 	defer p.postLineState(rels)
 	var held Release
+	// heldNamed is the held release the armed unhold line names, if any:
+	// it must run before any newer waiting one, or a fix parked behind a
+	// newer green release could never ship (see the held branch below).
+	var heldNamed Release
 	slow := false
 	for _, rel := range rels {
 		// Releases at or below start_after are ignored completely: a first
@@ -121,6 +141,12 @@ func (p *Promoter) Tick() error {
 			continue
 		}
 		if st.Phase == PhaseProdHold {
+			// The armed unhold line names this held release: remember it
+			// apart. A used line names nothing.
+			if p.Cfg.UnholdProduction != "" && p.State.UnholdConsumed != p.Cfg.UnholdProduction &&
+				rel.Tag == p.Cfg.UnholdProduction {
+				heldNamed = rel
+			}
 			held = rel // remember the newest held one
 			continue
 		}
@@ -139,8 +165,17 @@ func (p *Promoter) Tick() error {
 	// A held release runs only when no newer release was slow this tick:
 	// the fix is already out with /lgtm on its own merge request, so going
 	// back to the older one could reopen the merge request the hold closed
-	// and put the broken version back.
+	// and put the broken version back. The one exception is the release the
+	// armed unhold line names: a newer green release can be parked at the
+	// hold while the reviewed fix waits behind it, and without this the
+	// newest-parked rule would starve the fix for good. The named release
+	// still passes the same gates as any held one (staging green, strictly
+	// newer than the broken one, the downgrade refusal at the write), so
+	// the line names it and the promoter only obeys.
 	if held.Tag != "" && !slow {
+		if heldNamed.Tag != "" {
+			held = heldNamed
+		}
 		return p.finishTick(p.tickOne(held, PhaseProdHold))
 	}
 	return nil
@@ -329,6 +364,15 @@ func (p *Promoter) stopWake(rel Release, code, detail, wake string) error {
 // holdProduction puts production promotions on hold and wakes alcove-dev.
 // Staging keeps running new releases; nothing is rolled back.
 func (p *Promoter) holdProduction(rel Release, code, detail string) error {
+	return p.holdProductionWake(rel, code, detail, "PROMOTER production hold: "+code)
+}
+
+// holdProductionWake is holdProduction with a wake of its own: the canary
+// names its failed check in the wake, because that one line is all a
+// person sees before opening the pod log. The code is recorded as
+// State.HoldCode, which canary_rerun reads: a green re-run lifts only a
+// canary hold.
+func (p *Promoter) holdProductionWake(rel Release, code, detail, wake string) error {
 	p.logf("production hold on %s: %s: %s", rel.Tag, code, detail)
 	st := ReleaseState{Phase: PhaseProdHold, Note: code + ": " + detail}
 	// The open production merge request already carries /lgtm, and a hold
@@ -346,8 +390,9 @@ func (p *Promoter) holdProduction(rel Release, code, detail string) error {
 	}
 	p.State.ProductionHold = true
 	p.State.HoldTag = rel.Tag
+	p.State.HoldCode = code
 	p.State.Set(rel.Tag, st)
-	p.oweWake(rel, "failure", "PROMOTER production hold: "+code)
+	p.oweWake(rel, "failure", wake)
 	if err := p.save(); err != nil {
 		return err
 	}
@@ -531,6 +576,7 @@ func (p *Promoter) process(rel Release, phase string) error {
 				p.State.HoldTag, tag)
 			p.State.ProductionHold = false
 			p.State.HoldTag = ""
+			p.State.HoldCode = ""
 			p.State.UnholdConsumed = tag
 			if err := p.save(); err != nil {
 				return err
@@ -626,6 +672,12 @@ func (p *Promoter) staging(rel Release, phase string) error {
 	// staging status text can include its REPORT summary line.
 	suiteOut := ""
 	if p.rehearsing {
+		// The provisioning is a write, so a rehearsal only prints it; the
+		// suite run below is a real clone-and-run either way (report mode
+		// decides nothing), and the credential it would read is not there.
+		if perr := p.provisionModelCredential(); perr != nil {
+			return perr
+		}
 		if h, ok, herr := p.Staging.CheckVersion(tag); herr != nil || !ok {
 			p.logf("ASSUMED: staging would come up on %s (it reports %+v now)", tag, h)
 			p.logf("ASSUMED: staging suite green on %s", tag)
@@ -688,6 +740,9 @@ func (p *Promoter) staging(rel Release, phase string) error {
 		}
 		// --- the staging suite. Runs once per release; a restart before it
 		// passed runs it, a restart after does not. ---
+		if perr := p.provisionModelCredential(); perr != nil {
+			return perr
+		}
 		out, err := p.Suite.Run(tag, baseURL(p.Cfg.StagingHealthURL), deployedAt)
 		suiteOut = out
 		if strings.TrimSpace(out) != "" {
@@ -759,11 +814,25 @@ func (p *Promoter) promoteProduction(rel Release) error {
 	} else if _, err := p.Production.WaitVersion(tag, p.Cfg.HealthTimeout, p.Cfg.HealthPollInterval); err != nil {
 		return p.holdProduction(rel, "prod_unhealthy", err.Error())
 	}
+	// --- the production canary (goal 11 criterion 8). Runs once the
+	// release is live: health says the install came up, the canary says it
+	// works. A first failure is retried after the pause (errSlow, so a
+	// newer release can take the tick); a second holds production. ---
+	canaryOut, canaryRecord, cerr := p.canaryStep(rel)
+	if cerr != nil {
+		return cerr
+	}
 	p.GH.PostStatus(rel.Sha, "alcove-promoter/production", "success",
-		"production green on "+trimV(tag))
+		productionGreenDescription(trimV(tag), canaryOut))
 	if err := p.setPhase(tag, PhaseDone, ""); err != nil {
 		return err
 	}
+	// setPhase replaces the whole record, so the canary's verdict is
+	// written after it: green (with its summary), skipped, or empty when
+	// the canary never ran (an old tag, or the runner unconfigured).
+	st := p.State.Get(tag)
+	st.Canary = canaryRecord
+	p.State.Set(tag, st)
 	// A release that shipped ends every older release still unfinished,
 	// wherever it stopped — a staging merge request included: promoting any
 	// of them would be a downgrade, so they are superseded, without a wake,

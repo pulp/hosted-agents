@@ -61,6 +61,12 @@ type ReleaseState struct {
 	// suite must not move the epoch later — that would forgive the
 	// deploy's own slots to a run that never crossed the deploy.
 	DeployedAt time.Time `json:"deployed_at,omitempty"`
+	// Canary records the canary's outcome for a release that reached
+	// production: "passed", "skipped" or "failed: <summary>". Written only
+	// when a canary run finishes, so a restart in the middle of one leaves
+	// it empty and the canary starts again — never taken as passed or
+	// failed on a run that did not complete.
+	Canary string `json:"canary,omitempty"`
 }
 
 // DequeuedPR is a pull request the promoter cancelled from the merge
@@ -103,9 +109,19 @@ type State struct {
 	// Nothing rolls back.
 	ProductionHold bool   `json:"production_hold"`
 	HoldTag        string `json:"hold_tag,omitempty"`
+	// HoldCode is the reason the hold started (prod_unhealthy,
+	// tick_failures, canary_failed). canary_rerun lifts only a hold whose
+	// code is canary_failed: a re-run says nothing about a release that
+	// never came up at all.
+	HoldCode string `json:"hold_code,omitempty"`
 	// UnholdConsumed records the tag the unhold line already lifted a hold
 	// with; the line works once and is then ignored until it is removed.
 	UnholdConsumed string `json:"unhold_consumed,omitempty"`
+	// CanaryRerunConsumed records the tag the canary_rerun line already ran
+	// with; that line works once too and is then ignored until it is
+	// removed. A re-run that could not decide (production not live on the
+	// named tag, health unreadable) leaves the line armed.
+	CanaryRerunConsumed string `json:"canary_rerun_consumed,omitempty"`
 	// CloseOwed holds "tag:target" promotion merges whose close failed and
 	// are retried on every tick: a superseded or stopped release must never
 	// leave an open /lgtm'd MR behind.

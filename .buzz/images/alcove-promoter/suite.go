@@ -61,12 +61,31 @@ type SuiteRunner struct {
 	// version running before this one refuses any key it does not know.
 	// FixtureRepoURL is passed as ALCOVE_SUITE_FIXTURE_REPO_URL; the rest
 	// only pass when set, and the suite's own defaults apply otherwise.
-	FixtureRepoURL  string
-	FixtureRepoRef  string
-	FixtureSlot     int // seconds
-	FixtureTimeout  int // seconds
-	JudgeWindow     int // seconds
-	StateFile       string
+	FixtureRepoURL string
+	FixtureRepoRef string
+	FixtureSlot    int // seconds
+	FixtureTimeout int // seconds
+	JudgeWindow    int // seconds
+	StateFile      string
+	// ModelCredential is the NAME of the model provider credential the
+	// promoter provisions into the staging Bridge for the suite's
+	// model-call check (goal 11 line 4), passed as
+	// ALCOVE_SUITE_MODEL_CREDENTIAL. Only the name passes: the
+	// service-account JSON stays in the promoter's own environment and
+	// never reaches the suite. While empty the check skips visibly.
+	ModelCredential string
+	// K8sSecretRef and K8sCredentialValue are the k8s-secret test pair for
+	// the suite's k8s-cred-run check: the "<secret>/<key>" reference and
+	// the dummy value that key must carry. The reference is public config
+	// naming a dummy; the value is a Secret value, passed only as the
+	// comparison variable ALCOVE_SUITE_K8S_CREDENTIAL_VALUE. While either
+	// is empty the check skips visibly.
+	K8sSecretRef       string
+	K8sCredentialValue string
+	// CanaryRequired adds ALCOVE_CANARY_REQUIRED=1 to the environment: a
+	// canary SKIP (no test login, no GitLab keys) then counts as a
+	// failure instead of a pass. Only the canary runner sets it.
+	CanaryRequired bool
 }
 
 // Run clones the tag and runs the suite. Exit 0 is pass; anything else,
@@ -152,6 +171,19 @@ func (s SuiteRunner) Run(tag, targetURL string, deployedAt time.Time) (string, e
 	}
 	if s.StateFile != "" {
 		cmd.Env = append(cmd.Env, "ALCOVE_SUITE_STATE_FILE="+s.StateFile)
+	}
+	// The model credential passes as a name only: the service-account JSON
+	// lives in the promoter's own environment (a Vault-backed internal key)
+	// and must never reach the suite, which runs as the same user.
+	if s.ModelCredential != "" {
+		cmd.Env = append(cmd.Env, "ALCOVE_SUITE_MODEL_CREDENTIAL="+s.ModelCredential)
+	}
+	if s.K8sSecretRef != "" {
+		cmd.Env = append(cmd.Env, "ALCOVE_SUITE_K8S_SECRET_REF="+s.K8sSecretRef)
+		cmd.Env = append(cmd.Env, "ALCOVE_SUITE_K8S_CREDENTIAL_VALUE="+s.K8sCredentialValue)
+	}
+	if s.CanaryRequired {
+		cmd.Env = append(cmd.Env, "ALCOVE_CANARY_REQUIRED=1")
 	}
 	if !deployedAt.IsZero() {
 		cmd.Env = append(cmd.Env, "ALCOVE_SUITE_DEPLOYED_AT="+strconv.FormatInt(deployedAt.Unix(), 10))
