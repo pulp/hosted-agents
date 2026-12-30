@@ -75,27 +75,30 @@ spec:
           type: RuntimeDefault
       containers:
       - name: promoter
-        # v0.3.7 (tag built from the PR 349 merge commit da15c9a,
-        # run 52576520839), registry digest. Pinned by digest, never
-        # a tag. On top of v0.3.6, this build passes the suite's
-        # GitLab test-project settings (suite_gitlab_url,
-        # suite_gitlab_project here, suite_gitlab_token in
-        # PROMOTER_INTERNAL) to the staging suite as
-        # ALCOVE_SUITE_GITLAB_* env, each only when set, so the
-        # suite's gitlab-publish and workflow-run checks run. While
-        # any of the three is unset the suite skips both checks with
-        # a visible line naming the missing keys, so releases keep
-        # flowing in the window before the token lands in Vault.
-        # v0.3.6 refuses these keys and would crash-loop, so the
-        # public keys and this digest swap travel in one change, and
-        # the seventh internal key lands in the Vault entry only
-        # after this image is live.
-        # Rollback digest: 8877105f1000da662460c008cff3c3914d1e7549be1f5252b5e4de2a7355985b (v0.3.6).
-        # Rolling back to v0.3.6 is not just the digest swap: the
-        # two suite_gitlab_* public keys below must be removed too,
-        # and the Vault version of agent-merge-bot-rh set back, so
-        # PROMOTER_INTERNAL holds only the six keys v0.3.6 knows.
-        image: ghcr.io/pulp/alcove-promoter@sha256:da8495ea6a4bd696718978d213c29112ed8598c7901dc1440bab1d386ebfc598
+        # v0.3.8 (tag alcove-promoter-v0.3.8 built from the PR 365
+        # merge commit fd0ef15d, run 52845888194), registry digest.
+        # Pinned by digest, never a tag. On top of v0.3.7, this build
+        # adds the production canary (goal 11 criterion 8): once a
+        # release is live on production it runs canary.sh with the
+        # canary's own plain test login; a first failure retries after
+        # canary_retry_after, a second holds production (the same hold
+        # a broken deploy sets, lifted by the reviewed one-line unhold),
+        # and a canary_rerun line re-runs the canary of a live release —
+        # green lifts a canary hold, and clearing the line re-arms it.
+        # It also carries the PR 365 review fixes: a half-set
+        # suite_model_* group or suite_k8s_* pair loads with one log
+        # line naming the missing key and leaves that check off instead
+        # of refusing the config; a failed model-credential provisioning
+        # logs the error and runs the suite anyway; a failed canary says
+        # "canary" in its error, not "staging suite".
+        # No new config keys here: the canary keys and the suite model
+        # and k8s keys are refused by v0.3.7 and would crash-loop it,
+        # so they land in this config and in PROMOTER_INTERNAL only
+        # after this image is live, in their own reviewed change.
+        # Rollback digest: da8495ea6a4bd696718978d213c29112ed8598c7901dc1440bab1d386ebfc598 (v0.3.7).
+        # Rolling back to v0.3.7 is just the digest swap: this pull
+        # request changes no config keys.
+        image: ghcr.io/pulp/alcove-promoter@sha256:5f23146109b553e36efd16830612b129714d1752f0fb0b93550098b0dc85bc19
         imagePullPolicy: IfNotPresent
         args: ["-write"]
         securityContext:
