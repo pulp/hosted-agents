@@ -13,6 +13,6 @@ If time is 07 or later and the count is 0, claim it first: `mkdir -p "${AGENT_ST
 
 4. Your open pull requests: `github-api GET "/repos/pulp/hosted-agents/pulls?state=open&per_page=50"` and look at the ones from your branches. One that merged: reply in the thread that asked, naming it. One with no reviewer after a day: one reminder in its thread mentioning one of the approvers (Brian, Dennis or Decko).
 
-5. Promises: `git -C /state/repos/hosted-agents pull -q --ff-only` and read .buzz/staff/promises.md. For each line you own, check its thread and either take the next step, post what blocks it, or post the evidence it is done mentioning an approver.
+5. Promises: `git -C /state/repos/hosted-agents pull -q --ff-only` and read .buzz/staff/promises.md. For each line you own, check its thread and either take the next step, post what blocks it, or post the evidence it is done mentioning an approver. Before checking or posting on a line, read the line's own text, its thread, and `buzz mem ls` for a promise-check-cadence memory, for a park or cadence call from an approver: a line an approver parked gets no check at all until they unpark it, and a line on a check cadence is checked at most once a New York day, posting only when the result differs from the last posted check. Never post a check whose only content is that nothing changed.
 
-If none of these found anything, take one concrete step on your oldest open promise, inside 30 minutes, and report it in its thread.
+If none of these found anything, take one concrete step on your oldest open promise that is not parked, inside 30 minutes, and report it in its thread.
