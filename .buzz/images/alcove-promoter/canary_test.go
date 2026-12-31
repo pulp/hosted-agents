@@ -10,6 +10,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -339,7 +340,7 @@ func TestCanaryRerunGreenLiftsHold(t *testing.T) {
 	if s.state.CanaryRerunConsumed != "v0.1.0" {
 		t.Fatalf("the line must be consumed, got %q", s.state.CanaryRerunConsumed)
 	}
-	if got := s.state.Get("v0.1.0").Canary; got != "passed on rerun" {
+	if got := s.state.Get("v0.1.0").Canary; !strings.HasPrefix(got, "passed on rerun") {
 		t.Fatalf("the record must say passed on rerun, got %q", got)
 	}
 	var prodStatus string
@@ -963,5 +964,144 @@ func TestBridgeClientProvisionsModelCredential(t *testing.T) {
 	}
 	if len(f.Deletes) != 1 {
 		t.Fatalf("the promoter must not delete a credential it does not own, deletes=%v", f.Deletes)
+	}
+}
+
+// --- the runner must carry every setting canary.sh needs ---
+
+// canaryManifestConfig is the deployment manifest's config shape (public
+// keys plus the internal keys LoadConfig accepts from one file), carrying
+// every key the canary's three checks read.
+const canaryManifestConfig = `
+github_repo: alcove-ai/alcove
+gitlab_api: https://gitlab.example.com/api/v4
+upstream_project: service/app-interface
+fork_project: hosted-pulp/app-interface
+upstream_branch: master
+deploy_file: data/services/pulp/deploy-alcove.yml
+staging_namespace: crcs02ue1
+production_namespace: crcp01ue1
+staging_health_url: https://staging.example.com/api/v1/health
+production_health_url: https://production.example.com/api/v1/health
+suite_command: ./staging-tests/run.sh
+state_file: /var/lib/promoter/state.json
+start_after: v0.63.5
+suite_fixture_repo_url: https://github.com/alcove-ai/alcove
+suite_fixture_repo_ref: staging-suite-fixture
+suite_fixture_slot: 300
+suite_gitlab_url: https://gitlab.example.com
+suite_gitlab_project: hosted-pulp/alcove-suite-fixture
+suite_gitlab_token: glpat-test
+canary_command: ./staging-tests/canary.sh
+canary_timeout: 15m
+canary_retry_after: 10m
+canary_test_username: canary-user
+canary_test_password: canary-pass
+`
+
+// A config loaded with the same keys as the deployment manifest must put
+// every setting canary.sh needs for its three checks into the runner's
+// environment. The first automatic canary run skipped gitlab-publish and
+// workflow-run on every release because buildCanaryRunner dropped the
+// fixture repo URL while the config had it; this test fails on that code.
+func TestCanaryRunnerCarriesEverySettingCanaryShNeeds(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "promoter.yaml")
+	if err := os.WriteFile(path, []byte(canaryManifestConfig), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := LoadConfig(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := buildCanaryRunner(cfg)
+	env := r.buildEnv("https://production.example.com", "v0.63.34", time.Now())
+
+	has := func(want string) bool {
+		for _, e := range env {
+			if e == want {
+				return true
+			}
+		}
+		return false
+	}
+	for _, want := range []string{
+		// health and version
+		"ALCOVE_TARGET_URL=https://production.example.com",
+		"ALCOVE_EXPECTED_VERSION=0.63.34",
+		// the sign-in check
+		"ALCOVE_STAGING_TEST_USERNAME=canary-user",
+		"ALCOVE_STAGING_TEST_PASSWORD=canary-pass",
+		// gitlab-publish
+		"ALCOVE_SUITE_GITLAB_URL=https://gitlab.example.com",
+		"ALCOVE_SUITE_GITLAB_PROJECT=hosted-pulp/alcove-suite-fixture",
+		"ALCOVE_SUITE_GITLAB_TOKEN=glpat-test",
+		// gitlab-publish's and workflow-run's fixture agents
+		"ALCOVE_SUITE_FIXTURE_REPO_URL=https://github.com/alcove-ai/alcove",
+	} {
+		if !has(want) {
+			t.Errorf("the canary environment is missing %q; env:\n%s", want, strings.Join(env, "\n"))
+		}
+	}
+	// canary.sh reads none of these; passing them would couple the canary
+	// to the staging schedule checks' settings.
+	for _, unwanted := range []string{
+		"ALCOVE_SUITE_FIXTURE_REPO_REF=",
+		"ALCOVE_SUITE_FIXTURE_SLOT=",
+		"ALCOVE_SUITE_FIXTURE_TIMEOUT=",
+		"ALCOVE_SUITE_JUDGE_WINDOW=",
+		"ALCOVE_SUITE_STATE_FILE=",
+		"ALCOVE_CANARY_REQUIRED=",
+		"ALCOVE_SUITE_MODEL_CREDENTIAL=",
+		"ALCOVE_SUITE_K8S_SECRET_REF=",
+	} {
+		for _, e := range env {
+			if strings.HasPrefix(e, unwanted) {
+				t.Errorf("the canary environment must not carry %q (canary.sh does not read it)", e)
+			}
+		}
+	}
+}
+
+// --- skipped checks must be named ---
+
+// A canary run with skips names the skipped checks in the promoter log and
+// in the release record, so a run like the first automatic one (1 passed,
+// 2 skipped) cannot be read as a full pass.
+func TestCanarySkipsAreNamedInTheLogAndRecord(t *testing.T) {
+	s, canary := newCanaryStack(t, "v0.1.0", nil)
+	var logs []string
+	s.p.Logf = func(f string, a ...any) { logs = append(logs, fmt.Sprintf(f, a...)) }
+	canary.Verdicts["v0.1.0"] = canaryVerdict{Out: "PASS: healthy on 0.1.0\n" +
+		"REPORT: SKIP gitlab-publish: ALCOVE_SUITE_FIXTURE_REPO_URL unset\n" +
+		"REPORT: SKIP workflow-run: ALCOVE_SUITE_FIXTURE_REPO_URL unset\n" +
+		"REPORT: canary checks: 1 passed, 0 failed, 2 skipped\n"}
+	mergeAll(s, "v0.1.0")
+	if err := s.p.Tick(); err != nil {
+		t.Fatal(err)
+	}
+	if ph := s.phase("v0.1.0"); ph != PhaseDone {
+		t.Fatalf("a passing-with-skips canary must complete the release, got %q", ph)
+	}
+	want := "(skipped: gitlab-publish, workflow-run)"
+	if got := s.state.Get("v0.1.0").Canary; !strings.Contains(got, want) {
+		t.Fatalf("the record must name the skipped checks, got %q", got)
+	}
+	var statusSeen string
+	for _, st := range s.gh.statuses() {
+		if strings.HasPrefix(st, "alcove-promoter/production success ") {
+			statusSeen = st
+		}
+	}
+	if !strings.Contains(statusSeen, want) {
+		t.Fatalf("the production status must name the skipped checks, got %q", statusSeen)
+	}
+	var logSeen bool
+	for _, l := range logs {
+		if strings.Contains(l, "passed with skipped checks: gitlab-publish, workflow-run") {
+			logSeen = true
+		}
+	}
+	if !logSeen {
+		t.Fatalf("the log must name the skipped checks; logs:\n%s", strings.Join(logs, "\n"))
 	}
 }

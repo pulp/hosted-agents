@@ -131,13 +131,31 @@ func (s SuiteRunner) Run(tag, targetURL string, deployedAt time.Time) (string, e
 	defer cancel()
 	cmd := exec.CommandContext(ctx, s.Command)
 	cmd.Dir = dir
+	cmd.Env = s.buildEnv(targetURL, tag, deployedAt)
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		label := s.Label
+		if label == "" {
+			label = "staging suite"
+		}
+		return string(out), fmt.Errorf("%s failed: %v: %s", label, err, out)
+	}
+	return string(out), nil
+}
+
+// buildEnv assembles the suite script's environment. It is a method of its
+// own so a test can assert, from a config exactly like the deployment
+// manifest's, that every setting the script needs reaches it — the canary
+// once skipped both GitLab checks on every run because the runner silently
+// dropped one.
+func (s SuiteRunner) buildEnv(targetURL, tag string, deployedAt time.Time) []string {
 	// The suite gets a minimal environment on purpose: this pod's tokens
 	// (GITLAB_TOKEN, GH_TOKEN, the internal config) must never reach the
 	// suite script. Only the path, the home the tools need, the suite's
 	// own variables and the test login pass. The test login is an ordinary
 	// non-admin staging user, and it is all the suite holds: the promoter
 	// keeps its own identities to itself.
-	cmd.Env = []string{
+	env := []string{
 		"PATH=" + os.Getenv("PATH"),
 		"HOME=" + os.Getenv("HOME"),
 		"ALCOVE_TARGET_URL=" + targetURL,
@@ -151,57 +169,49 @@ func (s SuiteRunner) Run(tag, targetURL string, deployedAt time.Time) (string, e
 	// file and the deploy epoch pass independently of the fixture settings
 	// so a partial configuration skips only what it cannot run.
 	if s.FixtureRepoURL != "" {
-		cmd.Env = append(cmd.Env, "ALCOVE_SUITE_FIXTURE_REPO_URL="+s.FixtureRepoURL)
+		env = append(env, "ALCOVE_SUITE_FIXTURE_REPO_URL="+s.FixtureRepoURL)
 		if s.FixtureRepoRef != "" {
-			cmd.Env = append(cmd.Env, "ALCOVE_SUITE_FIXTURE_REPO_REF="+s.FixtureRepoRef)
+			env = append(env, "ALCOVE_SUITE_FIXTURE_REPO_REF="+s.FixtureRepoRef)
 		}
 		if s.FixtureSlot > 0 {
-			cmd.Env = append(cmd.Env, "ALCOVE_SUITE_FIXTURE_SLOT="+strconv.Itoa(s.FixtureSlot))
+			env = append(env, "ALCOVE_SUITE_FIXTURE_SLOT="+strconv.Itoa(s.FixtureSlot))
 		}
 		if s.FixtureTimeout > 0 {
-			cmd.Env = append(cmd.Env, "ALCOVE_SUITE_FIXTURE_TIMEOUT="+strconv.Itoa(s.FixtureTimeout))
+			env = append(env, "ALCOVE_SUITE_FIXTURE_TIMEOUT="+strconv.Itoa(s.FixtureTimeout))
 		}
 	}
 	if s.SuiteGitlabURL != "" {
-		cmd.Env = append(cmd.Env, "ALCOVE_SUITE_GITLAB_URL="+s.SuiteGitlabURL)
+		env = append(env, "ALCOVE_SUITE_GITLAB_URL="+s.SuiteGitlabURL)
 	}
 	if s.SuiteGitlabProject != "" {
-		cmd.Env = append(cmd.Env, "ALCOVE_SUITE_GITLAB_PROJECT="+s.SuiteGitlabProject)
+		env = append(env, "ALCOVE_SUITE_GITLAB_PROJECT="+s.SuiteGitlabProject)
 	}
 	if s.SuiteGitlabToken != "" {
-		cmd.Env = append(cmd.Env, "ALCOVE_SUITE_GITLAB_TOKEN="+s.SuiteGitlabToken)
+		env = append(env, "ALCOVE_SUITE_GITLAB_TOKEN="+s.SuiteGitlabToken)
 	}
 	if s.JudgeWindow > 0 {
-		cmd.Env = append(cmd.Env, "ALCOVE_SUITE_JUDGE_WINDOW="+strconv.Itoa(s.JudgeWindow))
+		env = append(env, "ALCOVE_SUITE_JUDGE_WINDOW="+strconv.Itoa(s.JudgeWindow))
 	}
 	if s.StateFile != "" {
-		cmd.Env = append(cmd.Env, "ALCOVE_SUITE_STATE_FILE="+s.StateFile)
+		env = append(env, "ALCOVE_SUITE_STATE_FILE="+s.StateFile)
 	}
 	// The model credential passes as a name only: the service-account JSON
 	// lives in the promoter's own environment (a Vault-backed internal key)
 	// and must never reach the suite, which runs as the same user.
 	if s.ModelCredential != "" {
-		cmd.Env = append(cmd.Env, "ALCOVE_SUITE_MODEL_CREDENTIAL="+s.ModelCredential)
+		env = append(env, "ALCOVE_SUITE_MODEL_CREDENTIAL="+s.ModelCredential)
 	}
 	if s.K8sSecretRef != "" {
-		cmd.Env = append(cmd.Env, "ALCOVE_SUITE_K8S_SECRET_REF="+s.K8sSecretRef)
-		cmd.Env = append(cmd.Env, "ALCOVE_SUITE_K8S_CREDENTIAL_VALUE="+s.K8sCredentialValue)
+		env = append(env, "ALCOVE_SUITE_K8S_SECRET_REF="+s.K8sSecretRef)
+		env = append(env, "ALCOVE_SUITE_K8S_CREDENTIAL_VALUE="+s.K8sCredentialValue)
 	}
 	if s.CanaryRequired {
-		cmd.Env = append(cmd.Env, "ALCOVE_CANARY_REQUIRED=1")
+		env = append(env, "ALCOVE_CANARY_REQUIRED=1")
 	}
 	if !deployedAt.IsZero() {
-		cmd.Env = append(cmd.Env, "ALCOVE_SUITE_DEPLOYED_AT="+strconv.FormatInt(deployedAt.Unix(), 10))
+		env = append(env, "ALCOVE_SUITE_DEPLOYED_AT="+strconv.FormatInt(deployedAt.Unix(), 10))
 	}
-	out, err := cmd.CombinedOutput()
-	if err != nil {
-		label := s.Label
-		if label == "" {
-			label = "staging suite"
-		}
-		return string(out), fmt.Errorf("%s failed: %v: %s", label, err, out)
-	}
-	return string(out), nil
+	return env
 }
 
 func trimV(tag string) string {

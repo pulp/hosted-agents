@@ -41,7 +41,13 @@ func buildCanaryRunner(cfg Config) SuiteRunner {
 		SuiteGitlabURL:     cfg.SuiteGitlabURL,
 		SuiteGitlabProject: cfg.SuiteGitlabProject,
 		SuiteGitlabToken:   cfg.SuiteGitlabToken,
-		CanaryRequired:     cfg.CanaryRequired,
+		// The canary's gitlab and workflow checks dispatch the fixture
+		// agents from the canary fixture branch, so without the repo URL
+		// they skip on every run while sign-in passes - a canary that
+		// looks green and proves nothing. The ref, slot and state file
+		// stay out: canary.sh reads none of them.
+		FixtureRepoURL: cfg.SuiteFixtureRepoURL,
+		CanaryRequired: cfg.CanaryRequired,
 	}
 }
 
@@ -116,7 +122,10 @@ func (p *Promoter) canaryStep(rel Release) (string, string, error) {
 	}
 	if err == nil {
 		p.canaryFails[tag] = 0
-		if summary := canarySummary(out); summary != "" {
+		if names := canarySkipNames(out); len(names) > 0 {
+			p.logf("canary for %s passed with skipped checks: %s", tag, strings.Join(names, ", "))
+		}
+		if summary := canarySummaryNamingSkips(out); summary != "" {
 			return out, "passed: " + summary, nil
 		}
 		return out, "passed", nil
@@ -240,7 +249,7 @@ func (p *Promoter) tickCanaryRerun() {
 	}
 	p.State.CanaryRerunConsumed = tag
 	if st := p.State.Get(tag); st.Phase == PhaseDone {
-		st.Canary = "passed on rerun"
+		st.Canary = "passed on rerun: " + canarySummaryNamingSkips(out)
 		p.State.Set(tag, st)
 	}
 	if p.State.ProductionHold && p.State.HoldCode == "canary_failed" {
@@ -255,7 +264,10 @@ func (p *Promoter) tickCanaryRerun() {
 			p.logf("canary_rerun: posting the production status: %v", err)
 		}
 	}
-	p.logf("canary_rerun for %s passed: %s", tag, canarySummary(out))
+	if names := canarySkipNames(out); len(names) > 0 {
+		p.logf("canary_rerun for %s passed with skipped checks: %s", tag, strings.Join(names, ", "))
+	}
+	p.logf("canary_rerun for %s passed: %s", tag, canarySummaryNamingSkips(out))
 	if err := p.save(); err != nil {
 		p.logf("canary_rerun: %v", err)
 	}
@@ -265,7 +277,7 @@ func (p *Promoter) tickCanaryRerun() {
 // the production status text, beside the health decision, so the canary's
 // verdict is readable off the commit without the pod log.
 func productionGreenDescription(version, canaryOut string) string {
-	if line := canarySummary(canaryOut); line != "" {
+	if line := canarySummaryNamingSkips(canaryOut); line != "" {
 		return "production green on " + version + "; " + line
 	}
 	return "production green on " + version
@@ -283,6 +295,43 @@ func canarySummary(canaryOut string) string {
 		}
 	}
 	return ""
+}
+
+// canarySkipNames returns the names of the canary's skipped checks, from
+// its "REPORT: SKIP <check>: ..." lines. The first automatic canary run
+// reported "1 passed, 0 failed, 2 skipped" and read like a pass; the names
+// make a skipped run say what it skipped, in the log and in the record.
+func canarySkipNames(canaryOut string) []string {
+	var names []string
+	for _, line := range strings.Split(canaryOut, "\n") {
+		line = strings.TrimSpace(line)
+		if !strings.HasPrefix(line, "REPORT: SKIP ") {
+			continue
+		}
+		name := strings.TrimPrefix(line, "REPORT: SKIP ")
+		if i := strings.Index(name, ":"); i >= 0 {
+			name = name[:i]
+		}
+		if name != "" {
+			names = append(names, name)
+		}
+	}
+	return names
+}
+
+// canarySummaryNamingSkips is canarySummary with the skipped checks named:
+// "REPORT: canary checks: 1 passed, 0 failed, 2 skipped (skipped:
+// gitlab-publish, workflow-run)". With no skips it is the summary line
+// itself, unchanged.
+func canarySummaryNamingSkips(canaryOut string) string {
+	summary := canarySummary(canaryOut)
+	if summary == "" {
+		return ""
+	}
+	if names := canarySkipNames(canaryOut); len(names) > 0 {
+		summary += " (skipped: " + strings.Join(names, ", ") + ")"
+	}
+	return summary
 }
 
 // canaryFailLine returns the canary's first failing check line
