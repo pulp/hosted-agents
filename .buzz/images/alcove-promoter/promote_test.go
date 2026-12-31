@@ -94,6 +94,122 @@ func TestFailedSuiteStopsRelease(t *testing.T) {
 	}
 }
 
+// A red suite run names its failed checks in the wake status and keeps its
+// masked REPORT: lines in the stop record, so nobody waits for a person
+// with pod access to learn which check failed.
+func TestFailedSuiteNamesItsChecks(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		out        string
+		wantWake   string
+		wantReport []string
+	}{
+		{
+			name: "one failed check",
+			out: "REPORT: PASS sign-in: login accepted\n" +
+				"REPORT: FAIL model-call: proxy log of 528a has no model-call entry after 60s\n" +
+				"REPORT: staging-work checks: 13 passed, 1 failed, 1 skipped\n",
+			wantWake:   "alcove-promoter/wake failure PROMOTER stopped: suite_failed: model-call",
+			wantReport: []string{"REPORT: PASS sign-in: login accepted", "REPORT: FAIL model-call: proxy log of 528a has no model-call entry after 60s", "REPORT: staging-work checks: 13 passed, 1 failed, 1 skipped"},
+		},
+		{
+			name: "several failed checks",
+			out: "REPORT: FAIL model-call: no entry after 60s\n" +
+				"REPORT: FAIL dev-container-run: the prompt run did not record completed\n" +
+				"REPORT: staging-work checks: 12 passed, 2 failed, 1 skipped\n",
+			wantWake: "alcove-promoter/wake failure PROMOTER stopped: suite_failed: model-call, dev-container-run",
+			wantReport: []string{"REPORT: FAIL model-call: no entry after 60s",
+				"REPORT: FAIL dev-container-run: the prompt run did not record completed",
+				"REPORT: staging-work checks: 12 passed, 2 failed, 1 skipped"},
+		},
+		{
+			name:     "died before its first REPORT line",
+			out:      "git clone: fatal: repository not found\n",
+			wantWake: "alcove-promoter/wake failure PROMOTER stopped: suite_failed",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := newStack(t, "v0.1.0", nil)
+			s.gl.MergeTitles = []string{"Promote v0.1.0 to staging"}
+			s.suite.Out = tc.out
+			s.suite.Err = errors.New("staging suite failed: exit status 1")
+			if err := s.p.Tick(); err != nil {
+				t.Fatal(err)
+			}
+			if ph := s.phase("v0.1.0"); ph != PhaseStopped {
+				t.Fatalf("want stopped, got %q", ph)
+			}
+			var wake string
+			for _, st := range s.gh.statuses() {
+				if strings.HasPrefix(st, "alcove-promoter/wake failure PROMOTER stopped: suite_failed") {
+					wake = st
+				}
+			}
+			if wake == "" {
+				t.Fatalf("no suite_failed wake status; got %v", s.gh.statuses())
+			}
+			if wake != tc.wantWake {
+				t.Fatalf("wake: want %q, got %q", tc.wantWake, wake)
+			}
+			if len(wake) > 140 {
+				t.Fatalf("wake over 140 characters: %q", wake)
+			}
+			st := s.state.Get("v0.1.0")
+			if tc.wantReport == nil {
+				if st.StopReport != "" {
+					t.Fatalf("a run with no REPORT: lines must record none, got %q", st.StopReport)
+				}
+			} else {
+				if got := st.StopReport; got != strings.Join(tc.wantReport, "\n") {
+					t.Fatalf("stop report:\nwant %q\ngot %q", strings.Join(tc.wantReport, "\n"), got)
+				}
+			}
+		})
+	}
+}
+
+// failedChecksWake alone: the names are capped, never the whole status, and
+// a long list ends with a +N more tail instead of overflowing.
+func TestFailedChecksWakeCap(t *testing.T) {
+	var sb strings.Builder
+	sb.WriteString("REPORT: staging-work checks: 0 passed, 40 failed, 0 skipped\n")
+	var wantNames []string
+	for i := 0; i < 40; i++ {
+		name := fmt.Sprintf("check-with-a-long-name-%02d", i)
+		wantNames = append(wantNames, name)
+		sb.WriteString("REPORT: FAIL " + name + ": something red\n")
+	}
+	wake := failedChecksWake("PROMOTER stopped: suite_failed", sb.String())
+	if len(wake) > 140 {
+		t.Fatalf("wake over 140 characters: %q", wake)
+	}
+	if !strings.HasPrefix(wake, "PROMOTER stopped: suite_failed: "+wantNames[0]) {
+		t.Fatalf("wake must lead with the first names, got %q", wake)
+	}
+	if !strings.Contains(wake, " (+") || !strings.HasSuffix(wake, " more)") {
+		t.Fatalf("a list that does not fit must end with a +N more tail, got %q", wake)
+	}
+	// Every name is either spelled out in the wake or counted by the tail:
+	// the tail's N plus the names present must add up to the 40 that ran.
+	named := 0
+	for _, n := range wantNames {
+		if strings.Contains(wake, n) {
+			named++
+		}
+	}
+	i := strings.LastIndex(wake, " (+")
+	if i < 0 {
+		t.Fatalf("no +N more tail: %q", wake)
+	}
+	var tail int
+	if _, err := fmt.Sscanf(wake[i+2:], "+%d more)", &tail); err != nil {
+		t.Fatalf("cannot read the +N more tail: %v: %q", err, wake)
+	}
+	if named+tail != len(wantNames) {
+		t.Fatalf("named %d + tail %d != %d checks: %q", named, tail, len(wantNames), wake)
+	}
+}
+
 // The newest release can be older than the staging suite (the suite landed
 // after it). In rehearsal only that is an assumption, printed and passed
 // over; a real promotion still fails on it. One test for each, plus the

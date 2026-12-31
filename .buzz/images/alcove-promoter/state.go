@@ -67,6 +67,12 @@ type ReleaseState struct {
 	// it empty and the canary starts again — never taken as passed or
 	// failed on a run that did not complete.
 	Canary string `json:"canary,omitempty"`
+	// StopReport keeps the suite's or the canary's masked REPORT: lines
+	// from the run that stopped the release (or set the production
+	// hold), so the verdict survives the pod log: the status names only
+	// the failed checks, the person reads the full lines here. Empty
+	// when the run died before its first REPORT: line.
+	StopReport string `json:"stop_report,omitempty"`
 }
 
 // DequeuedPR is a pull request the promoter cancelled from the merge

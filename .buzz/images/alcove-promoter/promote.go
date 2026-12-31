@@ -344,12 +344,33 @@ func (p *Promoter) stop(rel Release, code, detail string) error {
 	return p.stopWake(rel, code, detail, "PROMOTER stopped: "+code)
 }
 
+// stopSuite is stop for a red suite run whose output the promoter holds:
+// the wake names the run's failed checks (one status line is all a person
+// reads before any log), and the stop record keeps the run's masked
+// REPORT: lines. A run that died before its first REPORT: line wakes with
+// the bare code and records no lines: there is nothing truer to say.
+func (p *Promoter) stopSuite(rel Release, code, detail, runOut string) error {
+	return p.stopWakeReport(rel, code, detail,
+		failedChecksWake("PROMOTER stopped: "+code, runOut), reportLines(runOut))
+}
+
 // stopWake is stop with a wake description of its own: the staging_never_up
 // wake says whether health never answered at all or named a version.
 func (p *Promoter) stopWake(rel Release, code, detail, wake string) error {
+	return p.stopWakeReport(rel, code, detail, wake, "")
+}
+
+// stopWakeReport is stopWake plus the run's REPORT: lines for the stop
+// record. stop and stopWake are the no-report cases (nothing ran, or the
+// run left no REPORT: lines).
+func (p *Promoter) stopWakeReport(rel Release, code, detail, wake, report string) error {
 	p.logf("stopping %s: %s: %s", rel.Tag, code, detail)
-	p.State.Set(rel.Tag, ReleaseState{Phase: PhaseStopped, Note: code + ": " + detail,
-		StoppedAt: time.Now().UTC()})
+	st := ReleaseState{Phase: PhaseStopped, Note: code + ": " + detail,
+		StoppedAt: time.Now().UTC()}
+	if report != "" {
+		st.StopReport = report
+	}
+	p.State.Set(rel.Tag, st)
 	// A stopped release never leaves an open promotion MR behind: it
 	// carries /lgtm and the merge bot can land it later.
 	p.closePromotionMRs(rel.Tag)
@@ -689,7 +710,7 @@ func (p *Promoter) staging(rel Release, phase string) error {
 			if errors.Is(err, errSuiteMissing) {
 				p.logf("ASSUMED: %s predates the staging suite", tag)
 			} else {
-				return p.stop(rel, "suite_failed", err.Error())
+				return p.stopSuite(rel, "suite_failed", err.Error(), out)
 			}
 		}
 	} else {
@@ -755,7 +776,7 @@ func (p *Promoter) staging(rel Release, phase string) error {
 			p.logf("staging suite output:\n%s", out)
 		}
 		if err != nil {
-			return p.stop(rel, "suite_failed", err.Error())
+			return p.stopSuite(rel, "suite_failed", err.Error(), out)
 		}
 	}
 	p.GH.PostStatus(rel.Sha, "alcove-promoter/staging", "success",
@@ -774,6 +795,69 @@ func stagingGreenDescription(version, suiteOut string) string {
 		return "staging green on " + version + "; " + line
 	}
 	return "staging green on " + version
+}
+
+// reportLines keeps the run's masked REPORT: lines, one per line, for the
+// stop record: the suite masks its own credentials before printing, so the
+// lines are stored exactly as they ran. A run that died before its first
+// REPORT: line yields "".
+func reportLines(runOut string) string {
+	var lines []string
+	for _, line := range strings.Split(runOut, "\n") {
+		if line = strings.TrimSpace(line); strings.HasPrefix(line, "REPORT: ") {
+			lines = append(lines, line)
+		}
+	}
+	return strings.Join(lines, "\n")
+}
+
+// failedChecksWake appends the run's failed check names to a wake prefix,
+// keeping the whole wake within GitHub's 140-character status cap: names in
+// run order, and a "+N more" tail when they do not all fit. Check names
+// only, never output, because the status is public. A run with no REPORT:
+// FAIL line leaves the prefix as it was.
+func failedChecksWake(prefix, runOut string) string {
+	names := failedCheckNames(runOut)
+	if len(names) == 0 {
+		return prefix
+	}
+	wake := prefix
+	for i, name := range names {
+		add := ": " + name
+		if i > 0 {
+			add = ", " + name
+		}
+		if len(wake)+len(add) > 140 {
+			break
+		}
+		wake += add
+	}
+	// The names that did not fit are counted by a tail, and the tail must
+	// fit too: a name is dropped to make room for it. named counts what
+	// the wake carries, names never repeats, so Contains is exact here.
+	named := 0
+	for _, n := range names {
+		if strings.Contains(wake, n) {
+			named++
+		}
+	}
+	if tail := len(names) - named; tail > 0 {
+		suffix := fmt.Sprintf(" (+%d more)", tail)
+		for named > 0 && len(wake)+len(suffix) > 140 {
+			// Drop the last added name (cut at its separator) and try again.
+			if i := strings.LastIndex(wake, ", "); i >= 0 {
+				wake = wake[:i]
+			} else {
+				wake = prefix
+			}
+			named--
+			suffix = fmt.Sprintf(" (+%d more)", len(names)-named)
+		}
+		if len(wake)+len(suffix) <= 140 {
+			wake += suffix
+		}
+	}
+	return wake
 }
 
 // reportLine returns the suite's REPORT summary line ("REPORT: staging-work

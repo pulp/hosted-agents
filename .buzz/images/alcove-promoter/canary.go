@@ -154,10 +154,7 @@ func (p *Promoter) holdCanary(rel Release, out string, runErr error) error {
 	if line := canaryFailLine(out); line != "" {
 		detail = line + ": " + detail
 	}
-	wake := "PROMOTER production hold: canary_failed"
-	if check := canaryCheckName(out); check != "" {
-		wake += ": " + check
-	}
+	wake := failedChecksWake("PROMOTER production hold: canary_failed", out)
 	if err := p.holdProductionWake(rel, "canary_failed", detail, wake); err != nil {
 		return err
 	}
@@ -168,6 +165,7 @@ func (p *Promoter) holdCanary(rel Release, out string, runErr error) error {
 	st.Phase = PhaseDone
 	st.Note = "canary failed: " + detail
 	st.Canary = "failed: " + canarySummary(out)
+	st.StopReport = reportLines(out)
 	p.State.Set(rel.Tag, st)
 	for _, other := range p.State.releasesOlderThan(rel.Tag) {
 		if serr := p.supersede(Release{Tag: other}, "production", trimV(rel.Tag)); serr != nil {
@@ -347,15 +345,29 @@ func canaryFailLine(canaryOut string) string {
 	return ""
 }
 
-// canaryCheckName pulls the check name out of the first failing check
-// line, for the hold's wake: a short fixed identifier, never error detail.
-func canaryCheckName(canaryOut string) string {
-	line := canaryFailLine(canaryOut)
-	line = strings.TrimPrefix(line, "REPORT: FAIL ")
-	if i := strings.Index(line, ":"); i >= 0 {
-		return line[:i]
+// failedCheckNames returns the names of every failed check, from the
+// run's "REPORT: FAIL <check>: ..." lines, in run order, deduplicated.
+// The suite and the canary print the same line shape, so one parser
+// serves both; the wake names them all, because a person reading one
+// status line must learn every failed check, not just the first.
+func failedCheckNames(runOut string) []string {
+	var names []string
+	seen := map[string]bool{}
+	for _, line := range strings.Split(runOut, "\n") {
+		line = strings.TrimSpace(line)
+		if !strings.HasPrefix(line, "REPORT: FAIL ") {
+			continue
+		}
+		name := strings.TrimPrefix(line, "REPORT: FAIL ")
+		if i := strings.Index(name, ":"); i >= 0 {
+			name = name[:i]
+		}
+		if name != "" && !seen[name] {
+			seen[name] = true
+			names = append(names, name)
+		}
 	}
-	return ""
+	return names
 }
 
 // provisionModelCredential puts the model provider credential into the
