@@ -75,33 +75,28 @@ spec:
           type: RuntimeDefault
       containers:
       - name: promoter
-        # v0.3.9 (tag alcove-promoter-v0.3.9 built from the PR 369
-        # merge commit 37a801b0, run 52994372813), registry digest.
-        # Pinned by digest, never a tag. On top of v0.3.8, this build
-        # fixes the canary: buildCanaryRunner now passes the fixture
-        # repo URL, so gitlab-publish and workflow-run stop skipping on
-        # every run (the first automatic canary, on v0.63.34, was 1
-        # passed 2 skipped because it never reached canary.sh), and a
-        # run with skips names the skipped checks in the summary, the
-        # release record, the production status and a dedicated log
-        # line. A test loads a config with the same keys as this
-        # manifest and asserts every setting canary.sh needs reaches
-        # the runner's environment.
-        # PR 370 (this image) also set the suite_model_* keys (goal 11
-        # criterion 4; their Vault half, suite_model_credential_json,
-        # is live since !225168) and a one-shot canary_rerun: v0.63.34,
-        # which re-ran the live release's canary in full at 16:04Z:
-        # 3 passed, 0 failed, 0 skipped (commit status on ea8c6322).
-        # This pull request flips canary_required on and removes the
-        # spent rerun line, re-arming it. suite_k8s_secret_ref stays
-        # out until !225158 merges and staging has the Secret (its own
-        # pull request, 368, goal 15).
-        # Rollback digest: 5f23146109b553e36efd16830612b129714d1752f0fb0b93550098b0dc85bc19 (v0.3.8).
-        # Rolling back to v0.3.8 is the digest swap plus removing the
-        # suite_model_* and canary_required lines below: without the
-        # fixture repo fix a v0.3.8 canary skips both GitLab checks,
-        # and canary_required would turn every such skip into a hold.
-        image: ghcr.io/pulp/alcove-promoter@sha256:f08e6da9dbf5ecfae7601885da942f84ed14fa313ce2d6f42ba51fdb9ac415db
+        # v0.3.10 (tag alcove-promoter-v0.3.10 built from the PR 372
+        # merge commit 2e0ebee3, run 53043274865), registry digest.
+        # Pinned by digest, never a tag. On top of v0.3.9, this build
+        # names the failed checks when a run stops a release: the wake
+        # commit status says "PROMOTER stopped: suite_failed:
+        # <check>" (check names only, 140-character cap with a "+N
+        # more" tail, report-only failures left out, no output, because
+        # the status is public; a run that died before its first
+        # REPORT: line wakes with the bare code). The stop record in
+        # the state file gains StopReport, which keeps the run's masked
+        # REPORT: lines verbatim so the verdict survives the pod log,
+        # and the canary's hold wake names every failed check, not
+        # just the first. Nobody waits for a person with pod access to
+        # learn which check failed.
+        # This pull request changes no config keys: rolling back to
+        # v0.3.9 is just the digest swap below.
+        # The pin stays unmerged until the release that is stopped now
+        # (v0.63.36) has gone all the way through on the v0.3.9 pod:
+        # the stop and its fix ride the running image, and this build
+        # names the next one (Brian's Claude, alcove-bench, 2026-12-31).
+        # Rollback digest: f08e6da9dbf5ecfae7601885da942f84ed14fa313ce2d6f42ba51fdb9ac415db (v0.3.9).
+        image: ghcr.io/pulp/alcove-promoter@sha256:ba8a2be270603958f34ffdd2f8e6cc24d86e72745816958855263bf01eb05e80
         imagePullPolicy: IfNotPresent
         args: ["-write"]
         securityContext:
