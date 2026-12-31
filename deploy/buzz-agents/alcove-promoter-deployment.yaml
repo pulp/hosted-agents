@@ -87,18 +87,20 @@ spec:
         # line. A test loads a config with the same keys as this
         # manifest and asserts every setting canary.sh needs reaches
         # the runner's environment.
-        # This pull request also sets the suite_model_* keys (goal 11
+        # PR 370 (this image) also set the suite_model_* keys (goal 11
         # criterion 4; their Vault half, suite_model_credential_json,
-        # is live since !225168) and canary_rerun: v0.63.34, so the
-        # live release's canary re-runs in full without a new release.
-        # canary_required stays off until that run shows 3 passed,
-        # 0 skipped. suite_k8s_secret_ref stays out until !225158
-        # merges and staging has the Secret (its own pull request, 368).
+        # is live since !225168) and a one-shot canary_rerun: v0.63.34,
+        # which re-ran the live release's canary in full at 16:04Z:
+        # 3 passed, 0 failed, 0 skipped (commit status on ea8c6322).
+        # This pull request flips canary_required on and removes the
+        # spent rerun line, re-arming it. suite_k8s_secret_ref stays
+        # out until !225158 merges and staging has the Secret (its own
+        # pull request, 368, goal 15).
         # Rollback digest: 5f23146109b553e36efd16830612b129714d1752f0fb0b93550098b0dc85bc19 (v0.3.8).
         # Rolling back to v0.3.8 is the digest swap plus removing the
-        # suite_model_* and canary_rerun lines below: v0.3.8 reads them
-        # but re-arming the canary without the fixture repo fix would
-        # re-run a canary that skips both GitLab checks.
+        # suite_model_* and canary_required lines below: without the
+        # fixture repo fix a v0.3.8 canary skips both GitLab checks,
+        # and canary_required would turn every such skip into a hold.
         image: ghcr.io/pulp/alcove-promoter@sha256:f08e6da9dbf5ecfae7601885da942f84ed14fa313ce2d6f42ba51fdb9ac415db
         imagePullPolicy: IfNotPresent
         args: ["-write"]
@@ -234,16 +236,16 @@ spec:
             suite_model_credential: alcove-suite-model
             suite_model_project: lightwell-devel
             suite_model_region: us-east5
-            # canary_rerun re-runs the canary of the named live
-            # release once, without cutting a new release: green lifts
-            # a canary hold, red keeps it, and removing the line
-            # re-arms it. v0.63.34 is live on production; its canary
-            # ran with gitlab-publish and workflow-run skipped (the
-            # v0.3.9 build in this same pull request fixes the missing
-            # fixture repo URL), so this line makes the promoter
-            # re-run it in full. The line is consumed on use and must
-            # be removed to arm a new one.
-            canary_rerun: v0.63.34
+            # canary_required: a canary SKIP (a missing canary
+            # setting) now fails the canary instead of passing it:
+            # a release whose canary cannot run every check holds
+            # production after the retry, like any red canary.
+            # Turned on after the v0.3.9 re-run of v0.63.34 passed
+            # in full (3 passed, 0 failed, 0 skipped, 16:04Z,
+            # commit status on ea8c6322). The canary_rerun line that
+            # produced it is removed here, so it is armed again for
+            # the next need.
+            canary_required: true
         resources:
           requests:
             cpu: 50m
