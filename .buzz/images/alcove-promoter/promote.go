@@ -821,26 +821,24 @@ func failedChecksWake(prefix, runOut string) string {
 	if len(names) == 0 {
 		return prefix
 	}
+	// named counts the names as they are added, never by searching the
+	// wake: a name that is a substring of another (or of the prefix)
+	// would otherwise count double and shrink the "+N more" tail.
+	named := 0
 	wake := prefix
-	for i, name := range names {
+	for _, name := range names {
 		add := ": " + name
-		if i > 0 {
+		if named > 0 {
 			add = ", " + name
 		}
 		if len(wake)+len(add) > 140 {
 			break
 		}
 		wake += add
+		named++
 	}
 	// The names that did not fit are counted by a tail, and the tail must
-	// fit too: a name is dropped to make room for it. named counts what
-	// the wake carries, names never repeats, so Contains is exact here.
-	named := 0
-	for _, n := range names {
-		if strings.Contains(wake, n) {
-			named++
-		}
-	}
+	// fit too: names are dropped to make room for it.
 	if tail := len(names) - named; tail > 0 {
 		suffix := fmt.Sprintf(" (+%d more)", tail)
 		for named > 0 && len(wake)+len(suffix) > 140 {

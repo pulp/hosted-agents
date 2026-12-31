@@ -2,6 +2,7 @@ package main
 
 import (
 	"errors"
+	"regexp"
 	"strings"
 	"time"
 )
@@ -345,11 +346,19 @@ func canaryFailLine(canaryOut string) string {
 	return ""
 }
 
-// failedCheckNames returns the names of every failed check, from the
-// run's "REPORT: FAIL <check>: ..." lines, in run order, deduplicated.
-// The suite and the canary print the same line shape, so one parser
-// serves both; the wake names them all, because a person reading one
-// status line must learn every failed check, not just the first.
+// failedCheckNames returns the names of every failed check that DECIDES,
+// from the run's "REPORT: FAIL <check>: ..." lines, in run order,
+// deduplicated. The suite and the canary print the same line shape, so one
+// parser serves both; the wake names them all, because a person reading
+// one status line must learn every failed check, not just the first.
+//
+// Two shapes never reach the status. A "REPORT: FAIL <check> (report
+// only): ..." line failed a check that decides nothing — the release was
+// not stopped by it — so it is left out (it still lands in StopReport).
+// And a name is accepted only when it is all lowercase letters, digits
+// and dashes (the suite's check names are exactly that shape): the status
+// is public, and a malformed line — no colon, a detail the parser mistook
+// for a name — must never put free text on it.
 func failedCheckNames(runOut string) []string {
 	var names []string
 	seen := map[string]bool{}
@@ -362,13 +371,25 @@ func failedCheckNames(runOut string) []string {
 		if i := strings.Index(name, ":"); i >= 0 {
 			name = name[:i]
 		}
-		if name != "" && !seen[name] {
-			seen[name] = true
-			names = append(names, name)
+		// The report-only tag sits after the check name ("REPORT: FAIL
+		// gitlab-publish (report only): ..."): the check decided nothing,
+		// so it never reaches the status.
+		if strings.HasSuffix(name, " (report only)") {
+			continue
 		}
+		if !checkNameRe.MatchString(name) || seen[name] {
+			continue
+		}
+		seen[name] = true
+		names = append(names, name)
 	}
 	return names
 }
+
+// checkNameRe is the shape of a check name: lowercase letters, digits and
+// dashes, nothing else. Anchored, so a name that is part of a longer word
+// does not pass.
+var checkNameRe = regexp.MustCompile(`^[a-z0-9-]+$`)
 
 // provisionModelCredential puts the model provider credential into the
 // staging Bridge before the suite runs, so the suite's model-call check

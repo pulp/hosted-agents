@@ -127,6 +127,33 @@ func TestFailedSuiteNamesItsChecks(t *testing.T) {
 			out:      "git clone: fatal: repository not found\n",
 			wantWake: "alcove-promoter/wake failure PROMOTER stopped: suite_failed",
 		},
+		{
+			// The real v0.63.36 staging run (bench 2d152cde): the two
+			// report-only failures must not be named as if they stopped
+			// the release, only dev-container-run did.
+			name: "report-only failures are not named",
+			out: "REPORT: FAIL gitlab-publish (report only): the fixture's push returned HTTP none\n" +
+				"REPORT: FAIL workflow-run (report only): the workflow run ended as 'failed'\n" +
+				"REPORT: FAIL dev-container-run: the prompt run did not record completed with the dev-container and repo-group proofs\n" +
+				"REPORT: staging-work checks: 14 passed, 1 failed, 1 skipped\n" +
+				"REPORT: staging-work report-only checks: 2 failed (report only: a check not yet proven on the real staging decides nothing yet)\n",
+			wantWake: "alcove-promoter/wake failure PROMOTER stopped: suite_failed: dev-container-run",
+			wantReport: []string{"REPORT: FAIL gitlab-publish (report only): the fixture's push returned HTTP none",
+				"REPORT: FAIL workflow-run (report only): the workflow run ended as 'failed'",
+				"REPORT: FAIL dev-container-run: the prompt run did not record completed with the dev-container and repo-group proofs",
+				"REPORT: staging-work checks: 14 passed, 1 failed, 1 skipped",
+				"REPORT: staging-work report-only checks: 2 failed (report only: a check not yet proven on the real staging decides nothing yet)"},
+		},
+		{
+			// A FAIL line with no colon carries free text, not a check
+			// name: the status is public, so nothing of it is named.
+			name: "a FAIL line with no colon is left out",
+			out: "REPORT: FAIL the pod exploded and scattered error detail everywhere\n" +
+				"REPORT: FAIL model-call: no entry after 60s\n",
+			wantWake: "alcove-promoter/wake failure PROMOTER stopped: suite_failed: model-call",
+			wantReport: []string{"REPORT: FAIL the pod exploded and scattered error detail everywhere",
+				"REPORT: FAIL model-call: no entry after 60s"},
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			s := newStack(t, "v0.1.0", nil)
@@ -168,35 +195,32 @@ func TestFailedSuiteNamesItsChecks(t *testing.T) {
 	}
 }
 
-// failedChecksWake alone: the names are capped, never the whole status, and
-// a long list ends with a +N more tail instead of overflowing.
+// failedChecksWake alone: the names are capped, never the whole status, a
+// long list ends with a +N more tail instead of overflowing, and the tail
+// counts the names that were actually added — parsed out of the wake, not
+// searched for, so a short name contained in a longer one cannot count
+// itself as named.
 func TestFailedChecksWakeCap(t *testing.T) {
+	// Forty long names first, then "model-call", a substring of every one
+	// of them: an implementation that counted with Contains would count
+	// "model-call" as named whenever any "model-call-NN" made it in.
 	var sb strings.Builder
-	sb.WriteString("REPORT: staging-work checks: 0 passed, 40 failed, 0 skipped\n")
-	var wantNames []string
+	names := []string{"model-call"}
 	for i := 0; i < 40; i++ {
-		name := fmt.Sprintf("check-with-a-long-name-%02d", i)
-		wantNames = append(wantNames, name)
-		sb.WriteString("REPORT: FAIL " + name + ": something red\n")
+		names = append(names, fmt.Sprintf("model-call-%02d", i))
 	}
+	for _, n := range names[1:] {
+		sb.WriteString("REPORT: FAIL " + n + ": something red\n")
+	}
+	sb.WriteString("REPORT: FAIL model-call: something red\n")
 	wake := failedChecksWake("PROMOTER stopped: suite_failed", sb.String())
 	if len(wake) > 140 {
 		t.Fatalf("wake over 140 characters: %q", wake)
 	}
-	if !strings.HasPrefix(wake, "PROMOTER stopped: suite_failed: "+wantNames[0]) {
-		t.Fatalf("wake must lead with the first names, got %q", wake)
+	if !strings.HasPrefix(wake, "PROMOTER stopped: suite_failed: ") {
+		t.Fatalf("wake must lead with the prefix and a name, got %q", wake)
 	}
-	if !strings.Contains(wake, " (+") || !strings.HasSuffix(wake, " more)") {
-		t.Fatalf("a list that does not fit must end with a +N more tail, got %q", wake)
-	}
-	// Every name is either spelled out in the wake or counted by the tail:
-	// the tail's N plus the names present must add up to the 40 that ran.
-	named := 0
-	for _, n := range wantNames {
-		if strings.Contains(wake, n) {
-			named++
-		}
-	}
+	// The tail is mandatory here: 41 names cannot fit.
 	i := strings.LastIndex(wake, " (+")
 	if i < 0 {
 		t.Fatalf("no +N more tail: %q", wake)
@@ -205,8 +229,12 @@ func TestFailedChecksWakeCap(t *testing.T) {
 	if _, err := fmt.Sscanf(wake[i+2:], "+%d more)", &tail); err != nil {
 		t.Fatalf("cannot read the +N more tail: %v: %q", err, wake)
 	}
-	if named+tail != len(wantNames) {
-		t.Fatalf("named %d + tail %d != %d checks: %q", named, tail, len(wantNames), wake)
+	// Count the named entries by splitting the name list, so a name that
+	// is a substring of another cannot sneak in as named.
+	list := wake[len("PROMOTER stopped: suite_failed: "):i]
+	named := len(strings.Split(list, ", "))
+	if named+tail != len(names) {
+		t.Fatalf("named %d + tail %d != %d checks: %q", named, tail, len(names), wake)
 	}
 }
 
