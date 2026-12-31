@@ -75,30 +75,31 @@ spec:
           type: RuntimeDefault
       containers:
       - name: promoter
-        # v0.3.8 (tag alcove-promoter-v0.3.8 built from the PR 365
-        # merge commit fd0ef15d, run 52845888194), registry digest.
-        # Pinned by digest, never a tag. On top of v0.3.7, this build
-        # adds the production canary (goal 11 criterion 8): once a
-        # release is live on production it runs canary.sh with the
-        # canary's own plain test login; a first failure retries after
-        # canary_retry_after, a second holds production (the same hold
-        # a broken deploy sets, lifted by the reviewed one-line unhold),
-        # and a canary_rerun line re-runs the canary of a live release —
-        # green lifts a canary hold, and clearing the line re-arms it.
-        # It also carries the PR 365 review fixes: a half-set
-        # suite_model_* group or suite_k8s_* pair loads with one log
-        # line naming the missing key and leaves that check off instead
-        # of refusing the config; a failed model-credential provisioning
-        # logs the error and runs the suite anyway; a failed canary says
-        # "canary" in its error, not "staging suite".
-        # No new config keys here: the canary keys and the suite model
-        # and k8s keys are refused by v0.3.7 and would crash-loop it,
-        # so they land in this config and in PROMOTER_INTERNAL only
-        # after this image is live, in their own reviewed change.
-        # Rollback digest: da8495ea6a4bd696718978d213c29112ed8598c7901dc1440bab1d386ebfc598 (v0.3.7).
-        # Rolling back to v0.3.7 is just the digest swap: this pull
-        # request changes no config keys.
-        image: ghcr.io/pulp/alcove-promoter@sha256:5f23146109b553e36efd16830612b129714d1752f0fb0b93550098b0dc85bc19
+        # v0.3.9 (tag alcove-promoter-v0.3.9 built from the PR 369
+        # merge commit 37a801b0, run 52994372813), registry digest.
+        # Pinned by digest, never a tag. On top of v0.3.8, this build
+        # fixes the canary: buildCanaryRunner now passes the fixture
+        # repo URL, so gitlab-publish and workflow-run stop skipping on
+        # every run (the first automatic canary, on v0.63.34, was 1
+        # passed 2 skipped because it never reached canary.sh), and a
+        # run with skips names the skipped checks in the summary, the
+        # release record, the production status and a dedicated log
+        # line. A test loads a config with the same keys as this
+        # manifest and asserts every setting canary.sh needs reaches
+        # the runner's environment.
+        # This pull request also sets the suite_model_* keys (goal 11
+        # criterion 4; their Vault half, suite_model_credential_json,
+        # is live since !225168) and canary_rerun: v0.63.34, so the
+        # live release's canary re-runs in full without a new release.
+        # canary_required stays off until that run shows 3 passed,
+        # 0 skipped. suite_k8s_secret_ref stays out until !225158
+        # merges and staging has the Secret (its own pull request, 368).
+        # Rollback digest: 5f23146109b553e36efd16830612b129714d1752f0fb0b93550098b0dc85bc19 (v0.3.8).
+        # Rolling back to v0.3.8 is the digest swap plus removing the
+        # suite_model_* and canary_rerun lines below: v0.3.8 reads them
+        # but re-arming the canary without the fixture repo fix would
+        # re-run a canary that skips both GitLab checks.
+        image: ghcr.io/pulp/alcove-promoter@sha256:f08e6da9dbf5ecfae7601885da942f84ed14fa313ce2d6f42ba51fdb9ac415db
         imagePullPolicy: IfNotPresent
         args: ["-write"]
         securityContext:
@@ -216,6 +217,33 @@ spec:
             # and a rollback removes them (see the image comment).
             suite_gitlab_url: https://gitlab.cee.redhat.com
             suite_gitlab_project: hosted-pulp/alcove-suite-fixture
+            # The suite model test settings (goal 11 criterion 4): the
+            # name the promoter provisions for the suite's test team
+            # from the service-account JSON in PROMOTER_INTERNAL
+            # (suite_model_credential_json, live in Vault version 5
+            # since !225168), plus the project and region of that
+            # service account. Names and endpoints only, nothing
+            # credentialed, so they sit in the public part; the model
+            # JSON itself never reaches this file. A half-set group
+            # logs one line at start and its check skips visibly
+            # (v0.3.8), and the pair is whole here: the JSON key is
+            # already live. These keys ride the v0.3.9 pin (Brian's
+            # Claude, alcove-bench, 2026-12-31) so the model check
+            # does not wait on !225158, unlike suite_k8s_secret_ref
+            # which stays in its own pull request until that MR merges.
+            suite_model_credential: alcove-suite-model
+            suite_model_project: lightwell-devel
+            suite_model_region: us-east5
+            # canary_rerun re-runs the canary of the named live
+            # release once, without cutting a new release: green lifts
+            # a canary hold, red keeps it, and removing the line
+            # re-arms it. v0.63.34 is live on production; its canary
+            # ran with gitlab-publish and workflow-run skipped (the
+            # v0.3.9 build in this same pull request fixes the missing
+            # fixture repo URL), so this line makes the promoter
+            # re-run it in full. The line is consumed on use and must
+            # be removed to arm a new one.
+            canary_rerun: v0.63.34
         resources:
           requests:
             cpu: 50m
