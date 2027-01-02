@@ -645,11 +645,11 @@ class ChangeTypesParser(unittest.TestCase):
         self.assertIsNotNone(types)
         by = {t["name"]: t for t in types}
         self.assertEqual([t["name"] for t in types],
-                         ["enforcement", "trust", "promoter", "broker", "images", "deploy", "staff",
-                          "definition", "docs"])
+                         ["enforcement", "trust", "promoter", "oneoff", "broker", "images", "deploy",
+                          "staff", "definition", "docs"])
         for name in ("images", "staff", "definition", "docs"):
             self.assertIn("cos-rh", by[name]["auto"], name)
-        for name in ("enforcement", "trust", "promoter", "deploy"):
+        for name in ("enforcement", "trust", "promoter", "oneoff", "deploy"):
             self.assertNotIn("cos-rh", by[name]["auto"], name)
         # first match wins: the config paths are enforcement before images
         self.assertEqual(next(t["name"] for t in types

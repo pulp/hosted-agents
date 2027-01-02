@@ -603,8 +603,9 @@ PR_377_ALCOVE_FILES = [".alcove/agents/investigator.yml", ".alcove/agents/review
 class OneoffType(unittest.TestCase):
     """The oneoff type (goal 16, Brian's Claude, alcove-bench 9e530d53, 2027-01-02, after the bot refused PR 377
     because .alcove/ was on no Buzz path): the one-off agent definitions and their security profile decide what
-    a one-off agent may reach and spend, so they always need two review lines from two different roles, one
-    from cos-rh and one from the approvers, and no author's role ever merges them alone."""
+    a one-off agent may reach and spend, so they always need two review lines from two different roles, at
+    least one of them from the approvers (two approvers are enough; a cos-rh line counts as the other),
+    and no author's role ever merges them alone."""
 
     def d(self, events, author="alcove-bot", fs=None):
         return decide(pr(author=author), files(*(fs or PR_377_ALCOVE_FILES)), events)
@@ -615,6 +616,14 @@ class OneoffType(unittest.TestCase):
             d = self.d([review("cos-rh"), review(approver)])
             self.assertTrue(d["merge"], approver)
             self.assertEqual(sorted(r["role"] for r in d["reviews"]), sorted(["cos-rh", approver]))
+
+    def test_two_approvers_merge_without_cos_rh(self):
+        # The rule is two different roles with at least one approver, not "one from cos-rh": two approvers
+        # are enough, which is also the only way a oneoff pull request cos-rh writes itself can merge.
+        for a, b in (("brian", "brians-claude"), ("dkliban", "ddebrito"), ("brians-claude", "dkliban")):
+            d = self.d([review(a), review(b)])
+            self.assertTrue(d["merge"], (a, b, d["why"]))
+            self.assertEqual(sorted(r["role"] for r in d["reviews"]), sorted([a, b]))
 
     def test_one_line_is_refused(self):
         for roles in (["cos-rh"], ["brians-claude"], ["dkliban"], []):

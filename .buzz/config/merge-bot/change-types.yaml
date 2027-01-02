@@ -67,7 +67,8 @@ types:
 # The one-off agent definitions and their security profiles (goal 16, Brian's Claude, alcove-bench 9e530d53,
 # 2027-01-02, after merge-bot-rh refused PR 377 because .alcove/ was on no Buzz path): they decide what a
 # one-off agent may reach and spend, so they always need two review lines from two different roles on the
-# same head sha, one from cos-rh and one from the approvers, and no author's role ever merges them alone:
+# same head sha, two different roles, at least one of them from the approvers (two approvers are enough;
+# a cos-rh line counts as the other), and no author's role ever merges them alone:
 # the type names no auto roles and no author_alone, whoever the author is. Only these two subtrees below
 # .alcove/ are the bot's business (BUZZ_PATHS grows with them); any other file there stays untyped and
 # never merges until someone decides on it.
