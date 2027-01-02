@@ -596,6 +596,77 @@ class TwoApprovals(unittest.TestCase):
                                     " (author: brians-claude)", d["why"])
 
 
+PR_377_ALCOVE_FILES = [".alcove/agents/investigator.yml", ".alcove/agents/reviewer.yml",
+                       ".alcove/security-profiles/oneoff-read-only.yml"]
+
+
+class OneoffType(unittest.TestCase):
+    """The oneoff type (goal 16, Brian's Claude, alcove-bench 9e530d53, 2027-01-02, after the bot refused PR 377
+    because .alcove/ was on no Buzz path): the one-off agent definitions and their security profile decide what
+    a one-off agent may reach and spend, so they always need two review lines from two different roles, one
+    from cos-rh and one from the approvers, and no author's role ever merges them alone."""
+
+    def d(self, events, author="alcove-bot", fs=None):
+        return decide(pr(author=author), files(*(fs or PR_377_ALCOVE_FILES)), events)
+
+    def test_merges_with_both_lines(self):
+        # PR 377's shape: alcove-dev authored, cos-rh's line plus an approver's, on the same head.
+        for approver in ("brian", "dkliban", "ddebrito", "brians-claude"):
+            d = self.d([review("cos-rh"), review(approver)])
+            self.assertTrue(d["merge"], approver)
+            self.assertEqual(sorted(r["role"] for r in d["reviews"]), sorted(["cos-rh", approver]))
+
+    def test_one_line_is_refused(self):
+        for roles in (["cos-rh"], ["brians-claude"], ["dkliban"], []):
+            d = self.d([review(r) for r in roles])
+            self.assertFalse(d["merge"], roles)
+            self.assertTrue(any("2 review lines" in w for w in d["why"]), d["why"])
+            self.assertIn("one from brian or dkliban or ddebrito or brians-claude",
+                          " ".join(d["why"]), d["why"])
+
+    def test_no_author_role_merges_alone(self):
+        # No auto and no author_alone for this type, whoever the author is: a role in the global auto
+        # list (cos-rh, or a person) still waits for both lines.
+        for author in ("alcove-bot", "hosted-pulp-bot", "dkliban", "decko", "bmbouter"):
+            d = self.d([], author=author)
+            self.assertFalse(d["merge"], author)
+            self.assertTrue(any("2 review lines" in w for w in d["why"]), (author, d["why"]))
+
+    def test_the_authors_own_line_never_counts(self):
+        # Authored by cos-rh: its own line cannot be one of the two, so a person's line alone is not enough.
+        d = self.d([review("brian")], author="hosted-pulp-bot")
+        self.assertFalse(d["merge"])
+        self.assertTrue(any("2 review lines" in w for w in d["why"]), d["why"])
+
+    def test_only_the_two_subtrees_are_the_bots_business(self):
+        # Nothing else below .alcove/ enters the bot's paths or its types, so it is left alone (or mixed-commented)
+        # rather than merged, until someone decides on it.
+        for path in (".alcove/workflows/nightly.yml", ".alcove/repo-groups/group.yml", ".alcove/README.md",
+                     ".alcove/agents", ".alcove/security-profiles"):
+            self.assertFalse(m.on_buzz_path(path), path)
+            self.assertIsNone(m.type_of(path, TYPES), path)
+        for path in PR_377_ALCOVE_FILES:
+            self.assertTrue(m.on_buzz_path(path), path)
+            self.assertEqual(m.type_of(path, TYPES)["name"], "oneoff", path)
+
+    def test_pr_377s_split_shape_merges_and_the_workflow_file_stays_cos_rhs(self):
+        # The split Brian's Claude settled (alcove-bench 9e530d53, 2027-01-02): PR 377 dropped its edit of
+        # .github/workflows/build-buzz-agent-cos-rh.yml (the enforcement type claims that file with
+        # authors: [cos-rh], and 377 is alcove-bot authored), and the workflow line travels in cos-rh's
+        # own pull request instead. So 377's shape, the oneoff files plus the cos-rh image files, merges
+        # on both lines, while the same pull request with the workflow file back in is refused.
+        fs = PR_377_ALCOVE_FILES + [".buzz/images/buzz-agent-cos-rh/oneoff-types/investigator.txt",
+                                    ".buzz/images/buzz-agent-cos-rh/oneoff-types/reviewer.txt",
+                                    ".buzz/images/buzz-agent-cos-rh/tests/test_oneoff_definitions.py"]
+        d = self.d([review("cos-rh"), review("brians-claude")], fs=fs)
+        self.assertTrue(d["merge"], d["why"])
+        self.assertEqual(sorted(d["types"]), ["images", "oneoff"])
+        d = self.d([review("cos-rh"), review("brians-claude")],
+                   fs=fs + [".github/workflows/build-buzz-agent-cos-rh.yml"])
+        self.assertFalse(d["merge"])
+        self.assertIn("enforcement: only cos-rh may author this type (author: alcove-dev)", d["why"], d["why"])
+
+
 AUTHOR_COUNTS_TYPES = m.load_types(
     "types:\n"
     "- name: promoter\n"

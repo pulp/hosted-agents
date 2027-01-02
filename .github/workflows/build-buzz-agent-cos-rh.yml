@@ -4,7 +4,7 @@ on:
     tags: ['buzz-agent-cos-rh-v*']
   workflow_dispatch:
   pull_request:
-    paths: ['.buzz/images/buzz-agent-cos-rh/**', 'deploy/buzz-agents/cos-rh-deployment.yaml']
+    paths: ['.buzz/images/buzz-agent-cos-rh/**', 'deploy/buzz-agents/cos-rh-deployment.yaml', '.alcove/agents/**', '.alcove/security-profiles/**']
 
 jobs:
   # On pull requests only the tests run; the build job below logs into ghcr

@@ -64,6 +64,16 @@ types:
   paths: [.buzz/images/alcove-promoter/**, .github/workflows/build-alcove-promoter.yml,
           deploy/buzz-agents/alcove-promoter-*, deploy/buzz-agents/alcove-promoter*]
   review: {roles: *definition_reviewers, count: 2, one_of: *approvers, author_counts: [cos-rh]}
+# The one-off agent definitions and their security profiles (goal 16, Brian's Claude, alcove-bench 9e530d53,
+# 2027-01-02, after merge-bot-rh refused PR 377 because .alcove/ was on no Buzz path): they decide what a
+# one-off agent may reach and spend, so they always need two review lines from two different roles on the
+# same head sha, one from cos-rh and one from the approvers, and no author's role ever merges them alone:
+# the type names no auto roles and no author_alone, whoever the author is. Only these two subtrees below
+# .alcove/ are the bot's business (BUZZ_PATHS grows with them); any other file there stays untyped and
+# never merges until someone decides on it.
+- name: oneoff
+  paths: [.alcove/agents/*, .alcove/security-profiles/*]
+  review: {roles: *definition_reviewers, count: 2, one_of: *approvers}
 # The broker files guard the secrets of every agent, so they never merge on green checks alone, whatever the
 # author's role (Brian's Claude, staff a19b9d51, event 154aab56, 2026-12-25, after the first head of PR 155 merged
 # mid-review and reached main broken): a change to them needs a review line.

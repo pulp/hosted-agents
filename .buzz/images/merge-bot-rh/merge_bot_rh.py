@@ -73,7 +73,11 @@ BUZZ_PATHS = (".buzz/*", "deploy/buzz-agents/*", "deploy/buzz-agents*",
               ".github/workflows/test-broker-stubs.yml", ".github/workflows/validate-experiments-state.yml",
               ".github/workflows/build-alcove-promoter.yml",
               ".github/workflows/check-session-secrets.yml", ".github/workflows/check-agent-revisions.yml",
-              "tools/experiments/*", "tools/agents/*", "tools/check_*")
+              "tools/experiments/*", "tools/agents/*", "tools/check_*",
+              # The one-off agent definitions and their security profiles (goal 16, Brian's Claude,
+              # alcove-bench 9e530d53, 2027-01-02): only these two subtrees below .alcove/, so any
+              # other kind of file there stays off the bot's paths until someone decides on it.
+              ".alcove/agents/*", ".alcove/security-profiles/*")
 
 
 def log(*a):
