@@ -100,9 +100,17 @@ class FakeBridge(BaseHTTPRequestHandler):
         if not self._team_ok():
             return
         if self.path.startswith("/api/v1/sessions?"):
-            # handleSessions GET: no status filter here; the caller counts
-            # non-terminal sessions itself.
-            sessions = [dict(s, id=rid) for rid, s in FakeBridge.state.items()]
+            # handleSessions GET: the status filter matches s.outcome
+            # exactly (api.go listSessions), so a status=running query
+            # lists every non-terminal session and nothing else.
+            from urllib.parse import parse_qs, urlparse
+            q = parse_qs(urlparse(self.path).query)
+            want = (q.get("status") or [""])[0]
+            sessions = []
+            for rid, s in FakeBridge.state.items():
+                if want and s.get("status") != want:
+                    continue
+                sessions.append(dict(s, id=rid))
             return self._json(200, {"sessions": sessions,
                                     "count": len(sessions),
                                     "total": len(sessions), "page": 1,
@@ -132,12 +140,16 @@ class FakeBridge(BaseHTTPRequestHandler):
         length = int(self.headers.get("Content-Length", 0))
         body = json.loads(self.rfile.read(length) or b"{}")
         if self.path == "/api/v1/sessions":
-            # handleSessions POST: 201 with the session, uuid id
+            # handleSessions POST: 201 with the session, uuid id. The
+            # auth middleware sets the submitter from the login, so the
+            # fake records this account as the starter, like the real
+            # Bridge does for the wrapper's Basic-auth token.
             CREATED.update(body)
             run_id = str(uuid.uuid4())
             with lock():
                 FakeBridge.state[run_id] = {
                     "id": run_id, "status": "running",
+                    "submitter": USER,
                     "prompt": body.get("prompt", ""),
                     "transcript": []}
             return self._json(201, {"id": run_id, "status": "running",
@@ -167,9 +179,10 @@ def lock():
     return _LOCK
 
 
-def make_session(status="completed", prompt="", events=None, run_id=None):
+def make_session(status="completed", prompt="", events=None, run_id=None,
+                 submitter=USER):
     return {"id": run_id or "2a1b3c4d-0000-4000-8000-000000000001",
-            "status": status, "prompt": prompt,
+            "status": status, "prompt": prompt, "submitter": submitter,
             "transcript": events if events is not None else []}
 
 
@@ -265,7 +278,7 @@ class OneoffTest(unittest.TestCase):
         # the fixed prompt sits between the leading lines and the task
         self.assertIn("one-off investigator", prompt)
         self.assertIn("checked-out: <repository>", prompt)
-        self.assertEqual(CREATED["agent_definition"], "investigator")
+        self.assertEqual(CREATED["agent_definition"], "One-off investigator")
 
     def test_start_requires_repo(self):
         rc = self.call(["start", "investigator", "--thread", "b" * 64])
@@ -276,6 +289,22 @@ class OneoffTest(unittest.TestCase):
         rc = self.start(extra=["--repo", "nope"])
         self.assertEqual(rc, 2)
         self.assertEqual(CREATED, {})
+
+    def test_start_accepts_one_pulp_repository(self):
+        rc = self.start(extra=["--repo", "pulp/pulpcore"])
+        self.assertEqual(rc, 0)
+        lines = CREATED["prompt"].split("\n")
+        self.assertEqual(lines[2], "oneoff-repos: alcove, pulp/pulpcore")
+
+    def test_start_refuses_pulp_names_that_reach_past_one_repo(self):
+        # letters, digits, dot, underscore, dash, one path segment only:
+        # nothing that could change the path or the host is accepted.
+        for bad in ["pulp/a/b", "pulp/", "pulp", "pulp/.hidden",
+                    "pulp/-dash", "pulp/x..git", "pulp/x.git",
+                    "pulp/x y", "pulp/../../etc", "pulp/x?y", "pulp/x\nz"]:
+            rc = self.start(extra=["--repo", bad])
+            self.assertEqual(rc, 2, bad)
+            self.assertEqual(CREATED, {}, bad)
 
     def test_start_refuses_unknown_type(self):
         rc = self.call(["start", "deployer", "--thread", "b" * 64,
@@ -391,12 +420,24 @@ class OneoffTest(unittest.TestCase):
         self.assertEqual(sorted(rcs), [0, 0, 0, 2])
         self.assertEqual(len(FakeBridge.state), 3)
 
-    def test_unknown_status_counts_against_the_cap(self):
+    def test_other_members_running_runs_do_not_count(self):
+        # The team is shared: three running sessions another member and a
+        # schedule started leave all three slots free.
         FakeBridge.state = {
-            "a": make_session(status="running", run_id="a"),
-            "b": make_session(status="running", run_id="b"),
-            "c": make_session(status="stuck-weird", run_id="c"),
+            "a": make_session(status="running", run_id="a",
+                              submitter="bmbouter"),
+            "b": make_session(status="running", run_id="b",
+                              submitter="scheduler"),
+            "c": make_session(status="running", run_id="c", submitter=None),
         }
+        rc = self.start()
+        self.assertEqual(rc, 0)
+        self.assertEqual(len(FakeBridge.state), 4)
+
+    def test_a_running_run_of_this_account_still_counts(self):
+        FakeBridge.state = {
+            rid: make_session(status="running", run_id=rid)
+            for rid in ("a", "b", "c")}
         rc = self.start()
         self.assertEqual(rc, 2)
         self.assertEqual(CREATED, {})
@@ -545,6 +586,74 @@ class OneoffTest(unittest.TestCase):
         rc = self.call(["cancel", s["id"]])
         self.assertEqual(rc, 0)
         self.assertEqual(FakeBridge.state[s["id"]]["status"], "cancelled")
+
+    # ---------- only this account's own runs ----------
+
+    def test_x_alcove_user_is_never_sent(self):
+        # The Bridge's auth middleware deletes a caller-sent X-Alcove-User
+        # and sets it from the login, so sending one is meaningless; the
+        # wrapper must not send it, and the submitter the Bridge returns
+        # is what it compares against instead.
+        s = make_session(status="running")
+        FakeBridge.state = {s["id"]: s}
+        self.start()
+        self.call(["status", s["id"]])
+        self.call(["transcript", s["id"]])
+        self.call(["cancel", s["id"]])
+        self.assertNotIn("x-alcove-user", AUTH_SEEN)
+
+    def test_status_and_result_refuse_a_run_this_account_did_not_start(self):
+        s = make_session(status="running", submitter="bmbouter",
+                         prompt=GOOD_PROMPT_LEADING + "fixed",
+                         events=[result_event("x")])
+        FakeBridge.state = {s["id"]: s}
+        self.assertEqual(self.call(["status", s["id"]]), 2)
+        self.assertIn("bmbouter", self.err())
+        self.assertEqual(self.call(["result", s["id"]]), 2)
+
+    def test_transcript_refuses_a_run_this_account_did_not_start(self):
+        s = make_session(status="running", submitter="scheduler")
+        FakeBridge.state = {s["id"]: s}
+        self.assertEqual(self.call(["transcript", s["id"]]), 2)
+        self.assertIn("scheduler", self.err())
+
+    def test_cancel_refuses_a_run_this_account_did_not_start(self):
+        # A scheduled run in the same team: readable and cancellable
+        # through the raw Bridge API by any team member, but never
+        # through this wrapper.
+        s = make_session(status="running", submitter="scheduler")
+        FakeBridge.state = {s["id"]: s}
+        rc = self.call(["cancel", s["id"]])
+        self.assertEqual(rc, 2)
+        self.assertIn("scheduler", self.err())
+        # the DELETE is never sent: the run is still running
+        self.assertEqual(FakeBridge.state[s["id"]]["status"], "running")
+
+    def test_a_run_without_a_submitter_is_refused(self):
+        s = make_session(status="running", submitter=None)
+        FakeBridge.state = {s["id"]: s}
+        self.assertEqual(self.call(["status", s["id"]]), 2)
+        self.assertIn("no submitter", self.err())
+        self.assertEqual(self.call(["result", s["id"]]), 2)
+        self.assertEqual(self.call(["transcript", s["id"]]), 2)
+        self.assertEqual(self.call(["cancel", s["id"]]), 2)
+        self.assertEqual(FakeBridge.state[s["id"]]["status"], "running")
+
+    def test_pulp_repository_proof_verifies_against_its_own_url(self):
+        seen = []
+        t.verify_commit = lambda url, sha, tree: (seen.append(url)
+                                                  or ("verified", ""))
+        s = make_session(status="completed",
+                         prompt="oneoff-thread: " + "a" * 63 + "f\n"
+                                "oneoff-channel: \noneoff-repos: pulp/pulpcore\n",
+                         events=[result_event("found it\nchecked-out: "
+                                              "pulp/pulpcore 0123456789abcdef "
+                                              + TREE)])
+        FakeBridge.state = {s["id"]: s}
+        rc = self.call(["result", s["id"]])
+        self.assertEqual(rc, 0)
+        self.assertEqual(json.loads(self.out())["status"], "done")
+        self.assertEqual(seen, ["https://github.com/pulp/pulpcore"])
 
     def test_missing_run_is_a_refusal_not_a_crash(self):
         rc = self.call(["result", str(uuid.uuid4())])

@@ -1,18 +1,21 @@
 #!/usr/bin/env python3
 """oneoff: start, read and cancel cos-rh's one-off agent runs (goal 16).
 
-The one-off agent types are read-only investigators and reviewers that live
-in their own Alcove team. This is the only command that reaches that team's
-runs. Without BROKER_MODE it forwards to the secret-broker sidecar
-(broker-client replays exit code and both streams); BROKER_MODE marks the
-sidecar itself, where the Alcove account arrives as four mounted files of
-the one-off Secret (oneoff-alcove-url, oneoff-alcove-user, oneoff-alcove-token,
-oneoff-team-id, under the mount below), so the account never reaches a
-session. The pod starts without the Secret: it is mounted optional, and a
-missing file is a refusal at call time, not a crash at startup.
+The one-off agent types are read-only investigators and reviewers whose
+account is an ordinary member of a shared Alcove team. This is the only
+command that reaches that account's runs. Without BROKER_MODE it forwards
+to the secret-broker sidecar (broker-client replays exit code and both
+streams); BROKER_MODE marks the sidecar itself, where the Alcove account
+arrives as four mounted files of the one-off Secret (oneoff-alcove-url,
+oneoff-alcove-user, oneoff-alcove-token, oneoff-team-id, under the mount
+below), so the account never reaches a session. The pod starts without the
+Secret: it is mounted optional, and a missing file is a refusal at call
+time, not a crash at startup.
 
   oneoff start <type> --thread <root-id> [--channel <uuid>] [--repo <name>]...
               # the task text comes on stdin, never a file path
+              # a --repo name is either a type's listed repository name or
+              # pulp/<name>: one public repository of the pulp organization
   oneoff status  <run-id>
   oneoff result  <run-id>          # JSON: status, exit reason, capped summary
   oneoff transcript <run-id> [--part name]
@@ -28,6 +31,13 @@ Design points (goal 16, reviewed in the bench thread):
 - Every id is validated before it touches a URL or the prompt: run ids and
   the channel are canonical uuids, the thread root is 64 hex, so
   '?action=delete', '../' and line breaks all end in a refusal.
+- The team is shared, so the wrapper scopes everything to this account's
+  own runs, client-side: the Bridge records who started a session (the
+  auth middleware deletes any caller-sent X-Alcove-User and sets it from
+  the login, and handleSessions stores it as the submitter), and status,
+  result, transcript and cancel refuse any run whose submitter is missing
+  or is not this account. The cap counts only this account's running
+  runs; scheduled runs and other members' runs never count.
 - The thread root id, channel uuid and the repositories the run must prove
   it checked out ride on the first three lines of the prompt
   (oneoff-thread:, oneoff-channel:, oneoff-repos:), so the run carries them
@@ -36,8 +46,6 @@ Design points (goal 16, reviewed in the bench thread):
   task text can never supply them.
 - At most three runs at once, across all types: the count and the start
   happen under one lock file, so parallel threads cannot both count two.
-  Every session the Bridge lists as active counts, whatever its status
-  string says.
 - A finished run counts as done only when the agent's final answer (the
   'result' event of its stream-json transcript, never a log or the task)
   carries a checked-out line per required repository, and every commit on
@@ -161,7 +169,12 @@ def api(method, path, body=None):
     # The personal apat_ token goes as Basic auth, never Bearer.
     req.add_header("Authorization",
                    "Basic " + base64.b64encode(f"{user}:{token}".encode()).decode())
-    req.add_header("X-Alcove-User", user)
+    # No X-Alcove-User is sent, ever: the Bridge's auth middleware deletes
+    # it from every request and sets it from the authenticated login
+    # (internal/auth/auth.go), and handleSessions stores that value as the
+    # session's submitter. Claiming a submitter in a header would change
+    # nothing and only invite confusion; the submitter the Bridge returns
+    # is the truth this wrapper compares against.
     req.add_header("X-Alcove-Team", team_id)
     if data is not None:
         req.add_header("Content-Type", "application/json")
@@ -243,24 +256,92 @@ def read_repos(prompt):
     return [r.strip() for r in raw.split(",") if r.strip()]
 
 
-TERMINAL = {"completed", "error", "timeout", "cancelled"}
+# A repository of the pulp GitHub organization a task may name: one name,
+# nothing that could reach past one repository path. The first character
+# is alphanumeric, so '.', '..' and names starting with a dash or dot are
+# refused, and a trailing '.git' is refused too because the canonical
+# repository name carries no suffix and the proof line must use it.
+PULP_REPO_RE = re.compile(r"^pulp/[A-Za-z0-9][A-Za-z0-9._-]*$")
+PULP_REPO_URL = "https://github.com/"
+
+
+def valid_pulp_repo_name(name):
+    """A pulp/<name> repository name, or None when it is not one."""
+    if not PULP_REPO_RE.fullmatch(name) or name.endswith(".git"):
+        return None
+    return name
+
+
+def repo_url(name, type_repos):
+    """The GitHub url a repository name verifies against.
+
+    A name listed in a type file keeps that url; a name of the form
+    pulp/<name> is any one public repository of the pulp organization.
+    Anything else is a refusal, so a name can never point outside
+    github.com or smuggle a path.
+    """
+    urls = dict(type_repos)
+    if name in urls:
+        return urls[name]
+    if valid_pulp_repo_name(name):
+        return PULP_REPO_URL + name
+    raise Refused(
+        f"'{name}' is not a repository this type can name: choose from "
+        f"{', '.join(sorted(urls))} or pulp/<name> for one public "
+        "repository of the pulp GitHub organization")
+
+
+def own_session(session):
+    """Refuse unless the Bridge recorded this account as the starter.
+
+    The Bridge checks team boundaries only, not who started a session, so
+    this comparison is the one-off scope: a run with no submitter, or a
+    submitter that is not this account, is never read, counted or
+    cancelled here.
+    """
+    user = secret_or_refusal("oneoff-alcove-user")
+    submitter = (session.get("submitter") or "").strip()
+    run_id = session.get("id", "")
+    if not submitter:
+        raise Refused(f"run {run_id} has no submitter recorded, so it "
+                      "cannot be shown to be this account's run")
+    if submitter != user:
+        raise Refused(f"run {run_id} was started by '{submitter}', not by "
+                      f"'{user}': only runs this account started are "
+                      "read or cancelled here")
 
 
 def count_running():
-    """Active runs: every session not in a terminal state.
+    """This account's active runs.
 
-    Listed without a status filter, so a session stuck in a status the
-    wrapper does not recognize still counts against the cap instead of
-    passing as free capacity. The team only ever runs one-offs, so the
-    first page of 100 holds every session there is.
+    The team is shared, so only sessions the Bridge lists as running and
+    whose submitter is this account count: scheduled runs and other
+    members' runs never touch the cap. 'running' is the Bridge's only
+    non-terminal status (internal/types.go: running, completed, error,
+    timeout, cancelled), so listing with that filter finds every active
+    session there is; a session of this account stuck in 'running' still
+    counts, and the caller can cancel it. Pages are followed while a full
+    page comes back, with a bound so a broken answer cannot loop forever.
     """
-    status, body = api("GET", "/api/v1/sessions?per_page=100")
-    if status != 200:
-        raise Refused(f"cannot list sessions (HTTP {status}): "
-                      f"{json.dumps(body)}")
-    sessions = (body or {}).get("sessions", [])
-    return sum(1 for s in sessions
-               if (s.get("status") or "").lower() not in TERMINAL)
+    user = secret_or_refusal("oneoff-alcove-user")
+    running = 0
+    page = 1
+    while True:
+        status, body = api("GET", f"/api/v1/sessions"
+                           f"?status=running&per_page=100&page={page}")
+        if status != 200:
+            raise Refused(f"cannot list sessions (HTTP {status}): "
+                          f"{json.dumps(body)}")
+        sessions = (body or {}).get("sessions", [])
+        running += sum(1 for s in sessions
+                       if (s.get("submitter") or "").strip() == user)
+        if len(sessions) < 100:
+            return running
+        page += 1
+        if page > 50:
+            raise Refused("cannot count this account's running runs: the "
+                          "Bridge lists more than 50 pages of running "
+                          "sessions")
 
 
 def flag_values(argv, flag):
@@ -340,12 +421,14 @@ def start(argv):
         raise Refused("--repo is required at least once: name the "
                       "repositories this run must prove it checked out, "
                       f"from {type_name}'s list: "
-                      + ", ".join(r[0] for r in type_repos))
-    repo_urls = dict(type_repos)
+                      + ", ".join(r[0] for r in type_repos)
+                      + ", or pulp/<name> for one public repository of the "
+                      "pulp GitHub organization")
     for name in wanted:
-        if name not in repo_urls:
-            raise Refused(f"'{name}' is not a repository of type {type_name}: "
-                          f"choose from {', '.join(repo_urls)}")
+        # Validates and refuses anything that is neither a listed
+        # repository nor a strict pulp/<name>; the url itself is used at
+        # proof-checking time, from the run's own oneoff-repos line.
+        repo_url(name, type_repos)
     if len(set(wanted)) != len(wanted):
         raise Refused("each --repo is named once: " + ", ".join(wanted))
     body = {"agent_definition": agent,
@@ -379,6 +462,7 @@ def fetch_session(run_id):
     if status != 200:
         raise Refused(f"cannot read run {run_id} (HTTP {status}): "
                       f"{json.dumps(body)}")
+    own_session(body)
     return body
 
 
@@ -457,7 +541,7 @@ def check_proof(answer, wanted, repo_urls):
             problems.append(("missing", f"no checked-out line for {name} in "
                                         "the final answer"))
             continue
-        if name not in repo_urls:
+        if name not in repo_urls or not repo_urls[name]:
             problems.append(("missing", f"no repository url known for "
                                         f"'{name}'"))
             continue
@@ -503,7 +587,7 @@ def result(argv):
     prompt = session.get("prompt", "") or ""
     answer = final_answer(session.get("transcript"))
     wanted = read_repos(prompt)
-    repo_urls = repo_urls_by_name()
+    repo_urls = resolve_repo_urls(wanted)
     _, problems = check_proof(answer, wanted, repo_urls) if wanted else ({}, [])
     status, reason = map_status(session.get("status"), problems)
     tail = "\n".join(answer.split("\n")[-TAIL_LINES:]) if answer else ""
@@ -544,13 +628,33 @@ def repo_urls_by_name():
     return urls
 
 
+def resolve_repo_urls(names):
+    """The url each required repository name verifies against, or None.
+
+    The names come from the run's own oneoff-repos line: a name a type
+    lists keeps its url, a strict pulp/<name> resolves to its one public
+    repository, and anything else resolves to None so the proof fails as
+    unresolvable instead of verifying a guess.
+    """
+    static = repo_urls_by_name()
+    urls = {}
+    for name in names:
+        if name in static:
+            urls[name] = static[name]
+        elif valid_pulp_repo_name(name):
+            urls[name] = PULP_REPO_URL + name
+        else:
+            urls[name] = None
+    return urls
+
+
 def status_cmd(argv):
     run_id = argv[0] if argv else ""
     session = fetch_session(run_id)
     prompt = session.get("prompt", "") or ""
     answer = final_answer(session.get("transcript"))
     wanted = read_repos(prompt)
-    repo_urls = repo_urls_by_name()
+    repo_urls = resolve_repo_urls(wanted)
     _, problems = check_proof(answer, wanted, repo_urls) if wanted else ({}, [])
     s, reason = map_status(session.get("status"), problems)
     return {"run_id": run_id, "status": s, "exit_reason": reason,
@@ -560,6 +664,9 @@ def status_cmd(argv):
 
 def cancel(argv):
     run_id = argv[0] if argv else ""
+    # The Bridge cancels on team access alone, so the ownership check has
+    # to happen first: only then is the DELETE sent at all.
+    fetch_session(run_id)
     status, body = api("DELETE", f"/api/v1/sessions/{valid_run_id(run_id)}")
     if status not in (200, 202):
         raise Refused(f"cannot cancel run {run_id} (HTTP {status}): "
@@ -570,6 +677,9 @@ def cancel(argv):
 def transcript_cmd(argv):
     run_id = valid_run_id(argv[0] if argv else "")
     part = flag_value(argv, "--part")
+    # The transcript endpoint carries no submitter, so the session detail
+    # is read first for the ownership check.
+    fetch_session(run_id)
     st, body = api("GET", f"/api/v1/sessions/{run_id}/transcript")
     if st != 200:
         raise Refused(f"cannot read the transcript of {run_id} (HTTP {st}): "

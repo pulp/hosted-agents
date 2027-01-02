@@ -1,8 +1,9 @@
 name: oneoff-read-only
 display_name: One-off read-only public access
 description: |
-  Read-only public GitHub access for the one-off agents (investigator,
-  reviewer): cloning and fetching the two public repositories over HTTPS,
+  Read-only public GitHub access for the one-off agents (One-off
+  investigator, One-off reviewer): cloning and fetching alcove-ai/alcove
+  and any public repository of the pulp GitHub organization over HTTPS,
   and reading their GitHub API data, with no credential anywhere. This
   profile is the agents' whole network: the Gate runs in enforce mode,
   every rule here is an allow rule, and anything not matching one is
@@ -21,7 +22,9 @@ rules:
   # answers for a push's first request too, but the push itself is
   # refused: git-receive-pack is on no allow rule. Paths appear with and
   # without the .git suffix because git requests whichever the clone URL
-  # names.
+  # names: on the pulp rules a * matches exactly one path segment, so
+  # /pulp/<name>.git/info/refs and /pulp/<name>/info/refs both pass while
+  # anything reaching past one repository name does not.
   - allow:
       method: GET
       host: github.com
@@ -41,23 +44,16 @@ rules:
   - allow:
       method: GET
       host: github.com
-      path: /pulp/hosted-agents/info/refs
-  - allow:
-      method: GET
-      host: github.com
-      path: /pulp/hosted-agents.git/info/refs
+      path: /pulp/*/info/refs
   - allow:
       method: POST
       host: github.com
-      path: /pulp/hosted-agents/git-upload-pack
-  - allow:
-      method: POST
-      host: github.com
-      path: /pulp/hosted-agents.git/git-upload-pack
-  # GitHub API reads below the two repositories, for what a fresh clone
-  # cannot answer (pull request metadata, CI statuses). Unauthenticated
-  # API requests are limited to 60 per hour, so the agent prompts say to
-  # read from the clone first.
+      path: /pulp/*/git-upload-pack
+  # GitHub API reads below the two fixed repositories and below any one
+  # repository of the pulp organization, for what a fresh clone cannot
+  # answer (pull request metadata, CI statuses). Unauthenticated API
+  # requests are limited to 60 per hour, so the agent prompts say to read
+  # from the clone first.
   - allow:
       method: GET
       host: api.github.com
@@ -65,4 +61,4 @@ rules:
   - allow:
       method: GET
       host: api.github.com
-      path: /repos/pulp/hosted-agents/**
+      path: /repos/pulp/*/**
