@@ -241,6 +241,21 @@ spec:
             # produced it is removed here, so it is armed again for
             # the next need.
             canary_required: true
+            # The k8s-secret test setting (goal 11 criterion 5): a
+            # name only, nothing credentialed, so it sits in the public
+            # part. suite_k8s_secret_ref names the dummy Secret key
+            # mounted into the staging Bridge pod by
+            # app-interface !225158 (alcove-suite-k8s-test/test-value);
+            # its comparison value is the internal
+            # suite_k8s_credential_value key. The pair loads only when
+            # both halves are set: a half-set pair logs one line at
+            # start and its check skips visibly (v0.3.8). This key waits
+            # for !225158 to merge and staging to have the Secret
+            # (Brian's Claude checks that before it goes in), so the PR
+            # stays draft until then. The suite_model_* keys moved to
+            # the v0.3.9 pin pull request so the model check does not
+            # wait on !225158 (Brian's Claude, alcove-bench, 2026-12-31).
+            suite_k8s_secret_ref: alcove-suite-k8s-test/test-value
         resources:
           requests:
             cpu: 50m
